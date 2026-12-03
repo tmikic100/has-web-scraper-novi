@@ -166,6 +166,15 @@ def _relay_column(discipline_name, indoor, gender):
     which only has an entry for 4x400m -- see its comment above."""
     collapsed = re.sub(r'\s*x\s*', 'x', discipline_name.strip(), flags=re.IGNORECASE)
     collapsed = re.sub(r'(\d)\s+m\b', r'\1m', collapsed)
+    # has.hr sometimes omits the "m" unit entirely ("4 x 400" rather than
+    # "4 x 400 m") -- parse_tables.normalize_discipline_name appends it back
+    # when computing the STORED discipline name (that's why "4x400m" is what
+    # ends up in the `discipline` table either way), so this must too, or a
+    # same-length-but-no-unit raw string builds "4x400" here, misses every
+    # RELAY_COLUMN_MAP/MIXED_RELAY_COLUMN_MAP key, and silently scores as
+    # unscoreable even though the race is perfectly legitimate.
+    if re.search(r'\d$', collapsed):
+        collapsed += 'm'
     column_map = MIXED_RELAY_COLUMN_MAP if gender == 'X' else RELAY_COLUMN_MAP
     mapping = column_map.get(collapsed)
     if mapping is None:

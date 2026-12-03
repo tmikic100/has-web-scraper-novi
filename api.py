@@ -1,25 +1,25 @@
-"""Read-only export API over athletics.db (new normalized schema).
+"""Read-only export API over the Postgres database (Railway, via db.py --
+this used to run directly against a local athletics.db SQLite file instead;
+see db.py's docstring for why/how that changed). New normalized schema.
 
 Mirrors the four export functions from the reference C# ExportController:
 club statistics, club records, athlete career, athlete single-year.
 Run with: uvicorn api:app --reload
 
-To point this at the synthetic test database instead of the real
-athletics.db (see build_db.py --test), set the ATHLETICS_DB_PATH
-environment variable before starting uvicorn, e.g.:
-  ATHLETICS_DB_PATH=athletics_test.db uvicorn api:app --reload --port 8000
+To point this at the synthetic test database instead of the real one (see
+build_db.py --test, which builds into a separate "test_build" Postgres
+schema rather than "public"), set ATHLETICS_SCHEMA=test_build before
+starting uvicorn, e.g.:
+  ATHLETICS_SCHEMA=test_build uvicorn api:app --reload --port 8000
 """
-# os: used here just to read the ATHLETICS_DB_PATH environment variable.
+# os: used here to read the DATABASE_URL (via db.py) and ATHLETICS_SCHEMA
+# environment variables.
 import os
 # re: used by discipline_sort_key to pull the distance/weight numbers out of
 # discipline names (e.g. the "110" out of "110 m prepone").
 import re
-# sqlite3: Python's built-in database driver for SQLite files.
-import sqlite3
 # defaultdict: used to group rank_snapshot rows by raceathlete_id.
 from collections import defaultdict
-# Path: object-oriented filesystem paths.
-from pathlib import Path
 # Optional[int] is a *type hint* meaning "an int, or None". Type hints don't
 # change how Python runs the code (Python doesn't enforce them at runtime by
 # default) -- they're documentation for humans and tools (editors, FastAPI
@@ -36,15 +36,17 @@ from fastapi import FastAPI, HTTPException, Query
 # different origin/port) can fetch data from this API.
 from fastapi.middleware.cors import CORSMiddleware
 
-# __file__ is this script's own path; .resolve() makes it an absolute path
-# (no "..", no relative segments) and .parent is the folder containing it.
-BASE_DIR = Path(__file__).resolve().parent
-# os.environ.get(name, default) reads an environment variable, falling back
-# to `default` if it isn't set -- this lets `ATHLETICS_DB_PATH=athletics_test.db
-# uvicorn api:app` point the whole API at the test database (see build_db.py
-# --test) without touching any code, while a plain `uvicorn api:app` with no
-# environment variable set still serves the real athletics.db as before.
-DB_PATH = Path(os.environ.get('ATHLETICS_DB_PATH', BASE_DIR / 'athletics.db'))
+# db: this project's own Postgres connection helper (see db.py) -- wraps
+#     psycopg2 with sqlite3-style ergonomics, since this file (and
+#     build_db.py, wa_ranking.py) were all originally written directly
+#     against sqlite3 before the pipeline moved onto Railway Postgres.
+import db
+
+# build_db.py's real pipeline always writes into the "public" schema; --test
+# writes into "test_build" instead (see build_db.TEST_SCHEMA) -- this lets
+# the API point at either without any other code changing, the same role
+# ATHLETICS_DB_PATH played for picking between two separate SQLite files.
+ATHLETICS_SCHEMA = os.environ.get('ATHLETICS_SCHEMA', 'public')
 
 # `app` is the central FastAPI application object. Every `@app.get(...)`
 # decorator below registers one more URL route on this same app. uvicorn
@@ -70,21 +72,29 @@ app.add_middleware(
 # call `health()` yourself; the web framework does, per incoming request.
 @app.get("/health")
 def health():
-    return {"status": "ok", "db_exists": DB_PATH.exists(), "db_path": str(DB_PATH)}
+    """Used by Railway's health check -- a real round trip to Postgres
+    (not just "did the process start"), since that's the failure mode that
+    actually matters for this API."""
+    try:
+        conn = get_conn()
+        try:
+            conn.execute('SELECT 1')
+            return {"status": "ok", "schema": ATHLETICS_SCHEMA}
+        finally:
+            conn.close()
+    except Exception as e:
+        return {"status": "error", "schema": ATHLETICS_SCHEMA, "detail": str(e)}
 
 
 def get_conn():
-    """Opens a fresh, read-only connection to athletics.db. A new connection
-    is opened per request (see the try/finally pattern in every endpoint
-    below) rather than one shared connection, which keeps requests isolated
-    and avoids any cross-request state or threading issues."""
-    # "file:...?mode=ro" plus uri=True is sqlite3's way of opening a database
-    # in strictly read-only mode -- this API only ever reads, never writes,
-    # so this guards against an API bug ever accidentally mutating the data.
-    conn = sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True)
-    # Return rows as sqlite3.Row objects instead of plain tuples, so callers
-    # can do row['column_name'] instead of remembering column positions.
-    conn.row_factory = sqlite3.Row
+    """Opens a fresh connection to Postgres, scoped to ATHLETICS_SCHEMA. A
+    new connection is opened per request (see the try/finally pattern in
+    every endpoint below) rather than one shared connection, which keeps
+    requests isolated and avoids any cross-request state or threading
+    issues. dict_rows=True makes every row dict-like (row['col'], dict(row)),
+    matching this file's original sqlite3.Row-based access throughout."""
+    conn = db.connect(dict_rows=True)
+    conn.execute(f'SET search_path TO "{ATHLETICS_SCHEMA}"')
     return conn
 
 

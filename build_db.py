@@ -1,16 +1,18 @@
 """
-Builds athletics.db from the parsed tablice_sezone/<year>/<file> season tables plus the
-has.hr club directory (tablice_sezone/klubovi/page_N.html), using the normalized schema
+Builds the Postgres database (Railway, via db.py/DATABASE_URL -- see that module's docstring;
+this used to build a local athletics.db SQLite file instead) from the parsed
+tablice_sezone/<year>/<file> season tables plus the has.hr club directory
+(tablice_sezone/klubovi/page_N.html), using the normalized schema
 (season/club/athlete/athlete_alias/clubathlete/discipline/wapoint/race/raceathlete).
 
 Processes seasons newest -> oldest and stops as soon as a season contains no result for
 club "AGR" -- those are the seasons that matter, and this is the boundary where AGR (as a
 club code) stops existing in the historical data.
 
-Incremental by default (see Loader.load_existing_state): an existing athletics.db is kept
-and only added to, rather than wiped and rebuilt from that run's scrape alone. This matters
-because has.hr's own season table pages only ever show each athlete's current season-best
-per discipline -- a mark superseded by a new PB simply disappears from has.hr's page (and
+Incremental by default (see Loader.load_existing_state): existing rows are kept and only
+added to, rather than wiped and rebuilt from that run's scrape alone. This matters because
+has.hr's own season table pages only ever show each athlete's current season-best per
+discipline -- a mark superseded by a new PB simply disappears from has.hr's page (and
 downloader.py re-fetches the current year's file fresh every run, per its FORCE_REFRESH_YEARS).
 Keeping the DB across runs is what lets earlier-in-the-season marks survive being superseded,
 which is what makes rank progression across a season (see wa_ranking.py) meaningful instead
@@ -20,17 +22,22 @@ of only ever reflecting whatever's currently on top. Pass --fresh to wipe and re
 
 # io: lets us wrap stdout with a different text encoding (see below).
 # re: regular expressions.
-# sqlite3: Python's built-in SQLite database driver.
+# db: this project's own Postgres connection helper (see db.py) -- wraps
+#     psycopg2 with sqlite3-style ergonomics (conn.execute(sql, params),
+#     '?' placeholders, executemany/executescript), since this module (and
+#     api.py, wa_ranking.py) were all originally written directly against
+#     sqlite3 before the pipeline moved onto Railway Postgres.
 # sys: access to the running interpreter's stdout, argv, etc.
 # unicodedata: Unicode character database -- used here to strip accents off
 #              letters (č -> c) for building a case/accent-insensitive
 #              search key.
 import io
 import re
-import sqlite3
 import sys
 import unicodedata
 from pathlib import Path
+
+import db
 
 # On some setups (notably Windows consoles), Python's default stdout
 # encoding isn't UTF-8, which would crash any `print()` of Croatian
@@ -52,7 +59,15 @@ from score_agr_2025 import resolve_column
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / 'tablice_sezone'
 CLUBS_DIR = DATA_DIR / 'klubovi'
-DB_PATH = BASE_DIR / 'athletics.db'
+
+# The real pipeline and --test both connect to the SAME Postgres database
+# (db.DATABASE_URL) now, rather than separate SQLite files -- isolated from
+# each other by Postgres SCHEMA instead. `SET search_path` (see build())
+# scopes every unqualified table name in SCHEMA_SQL/Loader to whichever of
+# these is active, so nothing else in this file needs to know which one is
+# in play.
+PROD_SCHEMA = 'public'
+TEST_SCHEMA = 'test_build'
 
 # --- Test mode (--test) ---------------------------------------------------
 # A small, fully synthetic dataset used to try out/demonstrate the
@@ -75,7 +90,6 @@ DB_PATH = BASE_DIR / 'athletics.db'
 # same incremental cache-based dedup, same AGR-boundary logic, nothing here
 # is a special case in the loading code itself.
 TEST_DATA_DIR = BASE_DIR / 'test_data' / 'tablice_sezone'
-TEST_DB_PATH = BASE_DIR / 'athletics_test.db'
 TEST_SNAPSHOTS_DIR = BASE_DIR / 'test_data' / 'snapshots'
 
 # IND (unattached athletes) isn't a real club, so it doesn't appear in the has.hr club
@@ -112,31 +126,49 @@ REPRESENTATIVE_TEAM_PREFIXES = ('REPREZENTACIJA', 'REPR.', 'REPREZ.')
 # conn.executescript() (used down in build()) runs every statement in this
 # string in order, in one call, which is how all 9 tables + 6 indexes below
 # get created for a brand-new database.
+#
+# Postgres-specific notes vs. this schema's original SQLite form (ported
+# when the pipeline moved off a committed athletics.db file onto Railway
+# Postgres -- see db.py):
+#   - INTEGER PRIMARY KEY (SQLite's rowid-alias autoincrement) -> SERIAL
+#     PRIMARY KEY (Postgres' own autoincrement-via-sequence).
+#   - TINYINT(1) -> SMALLINT. These columns store plain 0/1 (see e.g.
+#     int(indoor) at every INSERT site below), never Python bool/Postgres
+#     BOOLEAN -- keeping them integer-typed means every existing
+#     int(x)/bool(row[...]) call site in this codebase still works
+#     unchanged, instead of also chasing down an int<->bool cast at each one.
+#   - REAL -> DOUBLE PRECISION. SQLite's REAL is already 8-byte (same as a
+#     Python float); Postgres' REAL is only 4-byte single precision, so
+#     keeping REAL here would silently lose precision on every mark_value.
+#   - Partial UNIQUE indexes (... WHERE scrape_date IS NOT NULL) and the
+#     ON CONFLICT(...) ... DO UPDATE SET col = excluded.col upsert syntax in
+#     wa_ranking.py both already match Postgres' own syntax exactly (SQLite
+#     borrowed both straight from Postgres) -- nothing to change there.
 SCHEMA_SQL = """
 CREATE TABLE season (
-    id   INTEGER PRIMARY KEY,
+    id   SERIAL PRIMARY KEY,
     year INTEGER UNIQUE NOT NULL
 );
 
 CREATE TABLE club (
-    id         INTEGER PRIMARY KEY,
+    id         SERIAL PRIMARY KEY,
     name       TEXT,
     short_name TEXT UNIQUE NOT NULL,
     city       TEXT
 );
 
 CREATE TABLE athlete (
-    id         INTEGER PRIMARY KEY,
+    id         SERIAL PRIMARY KEY,
     name_key   TEXT NOT NULL,
     name       TEXT NOT NULL,
-    female     TINYINT(1),
+    female     SMALLINT,
     birth_year INTEGER,
     birthday   DATE,
     UNIQUE(name_key, birth_year)
 );
 
 CREATE TABLE athlete_alias (
-    id           INTEGER PRIMARY KEY,
+    id           SERIAL PRIMARY KEY,
     athlete_id   INTEGER NOT NULL REFERENCES athlete(id),
     name_variant TEXT NOT NULL,
     source_year  INTEGER,
@@ -144,7 +176,7 @@ CREATE TABLE athlete_alias (
 );
 
 CREATE TABLE clubathlete (
-    id         INTEGER PRIMARY KEY,
+    id         SERIAL PRIMARY KEY,
     athlete_id INTEGER NOT NULL REFERENCES athlete(id),
     club_id    INTEGER NOT NULL REFERENCES club(id),
     season_id  INTEGER NOT NULL REFERENCES season(id),
@@ -152,44 +184,44 @@ CREATE TABLE clubathlete (
 );
 
 CREATE TABLE discipline (
-    id         INTEGER PRIMARY KEY,
+    id         SERIAL PRIMARY KEY,
     name       TEXT NOT NULL,
     short_name TEXT,
     info       TEXT,
-    indoor     TINYINT(1) NOT NULL,
-    female     TINYINT(1) NOT NULL,
-    standard   TINYINT(1) NOT NULL DEFAULT 0,
-    higher_is_better TINYINT(1) NOT NULL,
+    indoor     SMALLINT NOT NULL,
+    female     SMALLINT NOT NULL,
+    standard   SMALLINT NOT NULL DEFAULT 0,
+    higher_is_better SMALLINT NOT NULL,
     UNIQUE(name, female, indoor)
 );
 
 CREATE TABLE wapoint (
-    id            INTEGER PRIMARY KEY,
+    id            SERIAL PRIMARY KEY,
     discipline_id INTEGER NOT NULL REFERENCES discipline(id),
     mark          TEXT NOT NULL,
-    mark_value    REAL NOT NULL,
+    mark_value    DOUBLE PRECISION NOT NULL,
     points        INTEGER NOT NULL,
     UNIQUE(discipline_id, mark_value)
 );
 
 CREATE TABLE race (
-    id            INTEGER PRIMARY KEY,
+    id            SERIAL PRIMARY KEY,
     season_id     INTEGER NOT NULL REFERENCES season(id),
     discipline_id INTEGER NOT NULL REFERENCES discipline(id),
     wind          TEXT,
-    wind_assisted TINYINT(1) NOT NULL DEFAULT 0,
-    exclude_from_ranking TINYINT(1) NOT NULL DEFAULT 0,
+    wind_assisted SMALLINT NOT NULL DEFAULT 0,
+    exclude_from_ranking SMALLINT NOT NULL DEFAULT 0,
     info          TEXT,
     mark          TEXT NOT NULL,
-    mark_value    REAL,
+    mark_value    DOUBLE PRECISION,
     city          TEXT,
     date          DATE,
     wa_points     INTEGER,
-    is_club_team  TINYINT(1) NOT NULL DEFAULT 1
+    is_club_team  SMALLINT NOT NULL DEFAULT 1
 );
 
 CREATE TABLE raceathlete (
-    id          INTEGER PRIMARY KEY,
+    id          SERIAL PRIMARY KEY,
     race_id     INTEGER NOT NULL REFERENCES race(id),
     athlete_id  INTEGER NOT NULL REFERENCES athlete(id),
     world_rank_senior  INTEGER,
@@ -210,7 +242,7 @@ CREATE TABLE raceathlete (
 );
 
 CREATE TABLE rank_snapshot (
-    id             INTEGER PRIMARY KEY,
+    id             SERIAL PRIMARY KEY,
     raceathlete_id INTEGER NOT NULL REFERENCES raceathlete(id),
     scrape_date    DATE,       -- real wa_ranking.py runs: the calendar date it ran on
     scrape_week    INTEGER,    -- wa_ranking.py --test runs: the --test-week number
@@ -238,7 +270,7 @@ CREATE INDEX idx_clubathlete_club ON clubathlete(club_id);
 CREATE INDEX idx_wapoint_lookup ON wapoint(discipline_id, mark_value);
 CREATE INDEX idx_rank_snapshot_raceathlete ON rank_snapshot(raceathlete_id);
 -- Exactly one row per (raceathlete, real scrape date) -- a re-run on the same
--- calendar day overwrites (see wa_ranking.py's INSERT OR REPLACE) rather than
+-- calendar day overwrites (see wa_ranking.py's upsert) rather than
 -- accumulating duplicates. Partial (WHERE ...) so this doesn't apply to the
 -- --test rows, which are NULL here.
 CREATE UNIQUE INDEX idx_rank_snapshot_real
@@ -258,7 +290,7 @@ CREATE UNIQUE INDEX idx_rank_snapshot_test
 # every future schema addition.
 ENSURE_SQL = """
 CREATE TABLE IF NOT EXISTS rank_snapshot (
-    id             INTEGER PRIMARY KEY,
+    id             SERIAL PRIMARY KEY,
     raceathlete_id INTEGER NOT NULL REFERENCES raceathlete(id),
     scrape_date    DATE,
     scrape_week    INTEGER,
@@ -417,19 +449,20 @@ class Loader:
     def get_season_id(self, year):
         """"Get or create" pattern used throughout this class: return the
         cached id if we've already seen this year, otherwise INSERT a new
-        row and cache the id SQLite just assigned it (`cur.lastrowid`) for
-        next time."""
+        row and cache the id Postgres just assigned it (via `RETURNING id`,
+        psycopg2's equivalent of sqlite3's `cur.lastrowid`) for next time."""
         if year in self.season_cache:
             return self.season_cache[year]
-        cur = self.conn.execute('INSERT INTO season(year) VALUES (?)', (year,))
-        self.season_cache[year] = cur.lastrowid
-        return cur.lastrowid
+        cur = self.conn.execute('INSERT INTO season(year) VALUES (?) RETURNING id', (year,))
+        new_id = cur.fetchone()[0]
+        self.season_cache[year] = new_id
+        return new_id
 
     def seed_clubs(self):
         """Populates the `club` table from the scraped has.hr club directory
         pages, plus the hardcoded PSEUDO_CLUBS. Runs every time (not just for
-        a fresh DB) -- `INSERT OR IGNORE` makes re-running this against
-        clubs already in the DB a harmless no-op."""
+        a fresh DB) -- `ON CONFLICT ... DO NOTHING` makes re-running this
+        against clubs already in the DB a harmless no-op."""
         self.known_club_codes = set()
         # Path.glob('page_*.html') finds every file matching that wildcard
         # pattern in CLUBS_DIR. sorted(..., key=...) with a lambda sorts
@@ -443,13 +476,15 @@ class Loader:
                     continue
                 self.known_club_codes.add(code)
                 self.conn.execute(
-                    'INSERT OR IGNORE INTO club(short_name, name, city) VALUES (?, ?, ?)',
+                    'INSERT INTO club(short_name, name, city) VALUES (?, ?, ?) '
+                    'ON CONFLICT (short_name) DO NOTHING',
                     (code, name, city),
                 )
         for code, name in PSEUDO_CLUBS.items():
             self.known_club_codes.add(code)
             self.conn.execute(
-                'INSERT OR IGNORE INTO club(short_name, name, city) VALUES (?, ?, NULL)',
+                'INSERT INTO club(short_name, name, city) VALUES (?, ?, NULL) '
+                'ON CONFLICT (short_name) DO NOTHING',
                 (code, name),
             )
 
@@ -492,10 +527,10 @@ class Loader:
             # run) -- insert a brand new athlete row.
             cur = self.conn.execute(
                 'INSERT INTO athlete(name_key, name, female, birth_year, birthday) '
-                'VALUES (?, ?, ?, ?, ?)',
+                'VALUES (?, ?, ?, ?, ?) RETURNING id',
                 (name_key, name, female, birth_year, birth_date),
             )
-            athlete_id = cur.lastrowid
+            athlete_id = cur.fetchone()[0]
             self.athlete_cache[cache_key] = athlete_id
         else:
             # Already know this athlete -- opportunistically fill in details
@@ -514,12 +549,13 @@ class Loader:
                 )
         # Record this exact spelling of the athlete's name as a known alias
         # (e.g. a maiden name, or a typo has.hr later fixed), so search can
-        # still find them by an old spelling too. OR IGNORE means "if this
-        # exact (athlete_id, name_variant) pair is already recorded, just
-        # silently do nothing instead of erroring on the UNIQUE constraint."
+        # still find them by an old spelling too. ON CONFLICT ... DO NOTHING
+        # means "if this exact (athlete_id, name_variant) pair is already
+        # recorded, just silently do nothing instead of erroring on the
+        # UNIQUE constraint."
         self.conn.execute(
-            'INSERT OR IGNORE INTO athlete_alias(athlete_id, name_variant, source_year) '
-            'VALUES (?, ?, ?)',
+            'INSERT INTO athlete_alias(athlete_id, name_variant, source_year) '
+            'VALUES (?, ?, ?) ON CONFLICT (athlete_id, name_variant) DO NOTHING',
             (athlete_id, name, year),
         )
         return athlete_id
@@ -566,10 +602,10 @@ class Loader:
             higher = is_higher_is_better(name, None)
             cur = self.conn.execute(
                 'INSERT INTO discipline(name, indoor, female, standard, higher_is_better) '
-                'VALUES (?, ?, ?, 0, ?)',
+                'VALUES (?, ?, ?, 0, ?) RETURNING id',
                 (name, int(indoor), int(female), int(higher)),
             )
-            discipline_id = cur.lastrowid
+            discipline_id = cur.fetchone()[0]
             entry = (discipline_id, higher)
             self.discipline_cache[key] = entry
         # Only the id and the (possibly re-derived) canonical name are
@@ -603,8 +639,8 @@ class Loader:
         # much faster than looping in Python and calling .execute() one row
         # at a time (fewer round-trips between Python and SQLite).
         self.conn.executemany(
-            'INSERT OR IGNORE INTO wapoint(discipline_id, mark, mark_value, points) '
-            'VALUES (?, ?, ?, ?)',
+            'INSERT INTO wapoint(discipline_id, mark, mark_value, points) '
+            'VALUES (?, ?, ?, ?) ON CONFLICT (discipline_id, mark_value) DO NOTHING',
             rows,
         )
 
@@ -615,8 +651,9 @@ class Loader:
         is a physical event, not an age-group listing, so a re-listing must reuse the existing
         race row. raceathlete no longer stores anything that varies per age-group listing
         (agegroup_id/rank were dropped -- ranking is now derived from birth year, not has.hr's
-        own category), so `INSERT OR IGNORE INTO raceathlete(race_id, athlete_id)` naturally
-        collapses re-listings into the single existing row via UNIQUE(race_id, athlete_id)."""
+        own category), so inserting into raceathlete(race_id, athlete_id) with
+        ON CONFLICT ... DO NOTHING naturally collapses re-listings into the single existing
+        row via UNIQUE(race_id, athlete_id)."""
         season_id = self.get_season_id(row.year)
         # Computed up front (not just inside the relay branch below) since
         # get_discipline_id needs to know it too, to route a non-club relay
@@ -664,16 +701,17 @@ class Loader:
                 cur = self.conn.execute(
                     'INSERT INTO race(season_id, discipline_id, wind, wind_assisted, '
                     'exclude_from_ranking, mark, mark_value, city, date, wa_points) '
-                    'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    'VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id',
                     (season_id, discipline_id, row.wind, int(row.wind_assisted),
                      int(row.exclude_from_ranking), row.mark_raw, mark_value, row.location,
                      row.perf_date, wa_points),
                 )
-                race_id = cur.lastrowid
+                race_id = cur.fetchone()[0]
                 self.race_cache[race_key] = race_id
                 self.new_race_count += 1
             self.conn.execute(
-                'INSERT OR IGNORE INTO raceathlete(race_id, athlete_id) VALUES (?, ?)',
+                'INSERT INTO raceathlete(race_id, athlete_id) VALUES (?, ?) '
+                'ON CONFLICT (race_id, athlete_id) DO NOTHING',
                 (race_id, athlete_id),
             )
         else:
@@ -685,12 +723,12 @@ class Loader:
                 cur = self.conn.execute(
                     'INSERT INTO race(season_id, discipline_id, wind, wind_assisted, '
                     'exclude_from_ranking, info, mark, mark_value, city, date, wa_points, '
-                    'is_club_team) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                    'is_club_team) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',
                     (season_id, discipline_id, row.wind, int(row.wind_assisted),
                      int(row.exclude_from_ranking), row.relay_team_name, row.mark_raw,
                      mark_value, row.location, row.perf_date, wa_points, int(club_team)),
                 )
-                race_id = cur.lastrowid
+                race_id = cur.fetchone()[0]
                 self.race_cache[race_key] = race_id
                 self.new_race_count += 1
             # Link every leg runner of this relay to the same race row --
@@ -702,7 +740,8 @@ class Loader:
                     leg_name, leg_birth_year, None, leg_gender, row.year,
                 )
                 self.conn.execute(
-                    'INSERT OR IGNORE INTO raceathlete(race_id, athlete_id) VALUES (?, ?)',
+                    'INSERT INTO raceathlete(race_id, athlete_id) VALUES (?, ?) '
+                    'ON CONFLICT (race_id, athlete_id) DO NOTHING',
                     (race_id, leg_athlete_id),
                 )
 
@@ -718,24 +757,36 @@ def season_files(year_dir):
     )
 
 
-def build(fresh=False, data_dir=DATA_DIR, db_path=DB_PATH):
-    """Incremental by default: an existing athletics.db is kept and only added to, so a
+def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
+    """Incremental by default: existing rows in `schema` are kept and only added to, so a
     result has.hr later drops from its own season table (superseded by a new season-best)
     stays in ours -- see Loader.load_existing_state. Pass fresh=True (or --fresh on the CLI)
     to wipe and rebuild from scratch instead, e.g. after a schema change: an incremental run
-    against a DB from an older schema version will fail (missing/renamed columns), since only
+    against tables from an older schema version will fail (missing/renamed columns), since only
     the fresh path runs SCHEMA_SQL.
 
-    data_dir/db_path default to the real tablice_sezone/athletics.db, but --test (see main())
-    points these at the small synthetic fixture set under test_data/ and athletics_test.db
-    instead -- everything below runs identically either way, since it never references the
-    module-level DATA_DIR/DB_PATH/CLUBS_DIR constants directly once inside this function."""
-    if fresh and db_path.exists():
-        db_path.unlink()  # delete the file
-    is_new_db = not db_path.exists()
-    # sqlite3.connect() creates the file automatically if it doesn't exist
-    # yet, so this is safe to call whether or not we just deleted it above.
-    conn = sqlite3.connect(db_path)
+    data_dir defaults to the real tablice_sezone/, but --test (see main()) points it at the
+    small synthetic fixture set under test_data/, and passes schema=TEST_SCHEMA instead of the
+    real PROD_SCHEMA -- everything below runs identically either way, since it never
+    references the module-level DATA_DIR/CLUBS_DIR/PROD_SCHEMA constants directly once inside
+    this function."""
+    conn = db.connect()
+    if fresh:
+        # Drop the whole schema (not just its tables) and recreate it empty
+        # -- the Postgres equivalent of unlinking and recreating a SQLite
+        # file -- so a fresh run starts from a genuinely clean slate.
+        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+    conn.commit()
+    # Every unqualified table name in SCHEMA_SQL/ENSURE_SQL/Loader's queries
+    # below resolves against whichever schema is active in THIS session --
+    # that's what lets --test run against TEST_SCHEMA with zero other
+    # changes to any query in this file.
+    conn.execute(f'SET search_path TO "{schema}"')
+    is_new_db = conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = 'season'",
+        (schema,),
+    ).fetchone() is None
     if is_new_db:
         conn.executescript(SCHEMA_SQL)
     conn.executescript(ENSURE_SQL)
@@ -819,12 +870,14 @@ if __name__ == '__main__':
     # -- args.fresh is False unless --fresh was actually passed on the
     # command line, in which case it becomes True.
     parser.add_argument('--fresh', action='store_true',
-                         help='wipe athletics.db and rebuild from scratch instead of the '
-                              'default incremental update (needed after a schema change)')
+                         help='wipe the target Postgres schema and rebuild from scratch '
+                              'instead of the default incremental update (needed after a '
+                              'schema change)')
     parser.add_argument('--test', action='store_true',
-                         help='build athletics_test.db from the small synthetic fixture set '
-                              'under test_data/ instead of the real tablice_sezone/athletics.db '
-                              '-- see the TEST_* constants above for the fixture layout')
+                         help='build into the "test_build" Postgres schema from the small '
+                              'synthetic fixture set under test_data/ instead of the real '
+                              'tablice_sezone/ into "public" -- see the TEST_* constants '
+                              'above for the fixture layout')
     parser.add_argument('--test-week', type=int,
                          help='only valid with --test: copies test_data/snapshots/week{N}_ssm26.html '
                               'over test_data/tablice_sezone/2026/ssm26.html before building, to '
@@ -864,6 +917,6 @@ if __name__ == '__main__':
             dst = TEST_DATA_DIR / '2026' / 'ssm26.html'
             shutil.copyfile(src, dst)
             print(f"[test] copied {src.name} -> {dst}")
-        build(fresh=args.fresh, data_dir=TEST_DATA_DIR, db_path=TEST_DB_PATH)
+        build(fresh=args.fresh, data_dir=TEST_DATA_DIR, schema=TEST_SCHEMA)
     else:
         build(fresh=args.fresh)

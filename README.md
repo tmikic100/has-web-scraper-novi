@@ -1,7 +1,7 @@
 # Athletics DB — how this project works
 
 A pipeline that scrapes Croatian Athletics Federation (has.hr) results into
-a normalized SQLite database, serves it through a small read-only API, and
+a normalized Postgres database, serves it through a small read-only API, and
 shows it on a static web page. Everything refreshes weekly with no manual
 steps once it's set up.
 
@@ -12,19 +12,28 @@ has.hr  --downloader.py-->  tablice_sezone/ (raw HTML)
                                     |
                             build_db.py (ETL + scoring)
                                     |
-                             athletics.db (SQLite)
+                      Postgres (Railway, via db.py/DATABASE_URL)
                                     |
                               api.py (FastAPI)
                                     |
                           docs/ (static frontend)
 ```
 
+The database used to be a SQLite file (`athletics.db`) committed straight
+into git and rebuilt on every push -- that worked, but committing a ~35MB
+binary file on every weekly update bloated the repo's `.git` history by
+several GB a year with no way to shrink it back down. It's now a real
+Postgres database on Railway instead (see `db.py`); nothing about the
+pipeline's logic changed, only where the data physically lives.
+
 Two things drive updates automatically:
 - **`.github/workflows/update-db.yml`** — every Monday, GitHub Actions
-  re-scrapes has.hr, rebuilds `athletics.db`, and pushes it if it changed.
-- **Render** (hosting the API) and **GitHub Pages** (hosting `docs/`) both
-  auto-deploy on every push to `master` — so the Monday commit above is the
-  only trigger the whole chain needs.
+  re-scrapes has.hr and updates the database directly (over Postgres'
+  public proxy -- see `DATABASE_URL` in that workflow's secrets).
+- **Railway** (hosting the API, connected to the same Postgres over its
+  private network) and **GitHub Pages** (hosting `docs/`) both auto-deploy
+  on every push to `master` — so a code push is the only trigger the deploy
+  side needs; the data side runs on its own weekly schedule independently.
 
 ---
 
@@ -106,8 +115,9 @@ imports this directly rather than duplicating the mapping.
 
 ## 4. The database — `build_db.py`
 
-This is the core ETL. Run standalone: `python build_db.py` (rebuilds
-`athletics.db` from scratch from whatever's currently in `tablice_sezone/`).
+This is the core ETL. Run standalone: `python build_db.py` (incrementally
+updates the Postgres database from whatever's currently in
+`tablice_sezone/`; `--fresh` wipes and rebuilds it from scratch instead).
 
 ### Schema
 
@@ -166,18 +176,17 @@ Other things worth knowing:
 
 ## 5. The API — `api.py`
 
-A thin **read-only** FastAPI layer directly over `athletics.db` — no ORM,
-plain SQL, one `sqlite3` connection opened and closed per request
-(`mode=ro` — the API never writes). Endpoints:
+A thin **read-only** FastAPI layer over Postgres (via `db.py`) — no ORM,
+plain SQL, one connection opened and closed per request. Endpoints:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | liveness check, used by Render |
+| `GET /health` | liveness check, used by Railway |
 | `GET /seasons` | list of years with data, powers the frontend's year dropdowns |
 | `GET /athletes/search?name=&exact=` | resolve a name (or partial name) to athlete id(s), matching current name or any past alias |
 | `GET /athletes/{id}/career` | full result history for one athlete |
 | `GET /athletes/{id}/{year}` | one athlete, one season |
-| `GET /clubs/{short_name}/statistics?year=` | roster size, races entered, podiums, WA points for a club/season |
+| `GET /clubs/{short_name}/statistics?year=` | a scored WA-points ranking of a club's best individual + relay results for a season |
 | `GET /clubs/{short_name}/records?year=` | best mark per discipline+gender for a club's roster; omit `year` for all-time |
 
 Run locally: `uvicorn api:app --reload` (defaults to `http://127.0.0.1:8000`).
@@ -192,14 +201,14 @@ four endpoints and two views. Served as-is by GitHub Pages from the
 `docs/` folder.
 
 - **`index.html`** — two panels: athlete search and club search.
-- **`app.js`** — all the logic. Worth knowing:
-  - `API_BASE_URL` at the top points at the deployed Render URL. Change
-    this if you ever move hosts.
-  - `api(path)` is the single fetch wrapper everything goes through. It
-    also drives the "waking up the server" banner: Render's free tier
-    sleeps after ~15 min idle, so a cold request can take up to a minute.
-    The banner only appears if a request is still pending after 2 seconds
-    (`wakeupTimer`), so normal warm requests show nothing.
+- **`app.js`** — all the logic. Worth knowing (NOTE: this description
+  predates the later page-based redesign under `docs/pages/*.html` with its
+  own `docs/js/config.js` holding `API_BASE_URL` -- verify against the
+  actual current files before relying on specifics below):
+  - `API_BASE_URL` pointed at the deployed API's URL -- now Railway's
+    (`docs/js/config.js`), not Render's. The "waking up the server" banner
+    this used to describe no longer applies: Railway's Hobby plan doesn't
+    sleep, so there's no cold start to bridge.
   - Athlete flow: search → click a match → `loadAthleteCareer()` fetches
     results, populates the discipline dropdown, draws a Chart.js line
     chart of `mark_value` over time for the selected discipline, and fills
@@ -211,12 +220,28 @@ four endpoints and two views. Served as-is by GitHub Pages from the
 
 ## 7. Hosting
 
-- **API → Render** (`Dockerfile`, `render.yaml`, free plan): the
-  `Dockerfile` copies `api.py` + `athletics.db` into a slim Python image
-  and runs `uvicorn` bound to Render's `$PORT`. `render.yaml` sets
-  `autoDeploy: true`, so any push to the connected branch rebuilds and
-  redeploys automatically — including the weekly bot commit. Free-tier
-  tradeoff: it sleeps when idle (see the banner above).
+- **API → Railway** (`Dockerfile`, `railway.json`, Hobby plan — $5/mo flat,
+  no sleep/cold start): the `Dockerfile` copies `api.py` + `db.py` into a
+  slim Python image and runs `uvicorn` bound to Railway's `$PORT`.
+  `railway.json` points at the same `Dockerfile`, and the service
+  auto-deploys on every push to the connected branch — including the
+  weekly bot commit. `DATABASE_URL` is set on the service as a reference to
+  the project's Postgres service (`${{Postgres.DATABASE_URL}}`), resolving
+  to Postgres' private `postgres.railway.internal` address — free, fast,
+  and never leaves Railway's network.
+  - This project previously ran on Render's free plan, which sleeps after
+    ~15 min idle (cold starts up to a minute). `render.yaml` is gone now
+    that Railway is the real deployment; CORS is `allow_origins=["*"]`, so
+    moving hosts again in the future needs no API code changes, just a new
+    `API_BASE_URL` in `docs/js/config.js`.
+- **Database → Railway Postgres**: a separate service in the same Railway
+  project. The deployed API reaches it over the private network (free,
+  no public exposure needed). GitHub Actions, however, runs on GitHub's own
+  infrastructure and can't see Railway's private network at all — so the
+  two workflows under `.github/workflows/` instead connect over Postgres'
+  public TCP proxy, using a `DATABASE_URL` repository secret (Settings →
+  Secrets and variables → Actions) that's a *different* URL than the one
+  the API service uses (public proxy host:port vs. the internal hostname).
 - **Frontend → GitHub Pages**, serving `docs/` directly, also rebuilds
   automatically on push. No separate build step needed since there's no
   bundler.
@@ -226,7 +251,13 @@ four endpoints and two views. Served as-is by GitHub Pages from the
 ```
 pip install -r requirements.txt
 
-# refresh data (only needed if you want newer results than what's committed)
+# DATABASE_URL must point at a reachable Postgres instance -- either
+# Railway's Postgres via its public proxy, or `railway connect postgres
+# --tunnel-only` for a private SSH tunnel to a local port (see db.py).
+export DATABASE_URL=postgresql://...
+
+# refresh data (only needed if you want newer results than what's already
+# in the database)
 python downloader.py
 python build_db.py
 

@@ -1,7 +1,7 @@
 """
 Attaches world / European / national list-ranking context to every
-individual has.hr result in athletics.db, sourced from worldathletics.org's
-toplists.
+individual has.hr result in the Postgres database (Railway, via db.py),
+sourced from worldathletics.org's toplists.
 
 Run after build_db.py: python wa_ranking.py [--season YEAR]
 
@@ -86,7 +86,10 @@ itself.
 # argparse: parses command-line flags like --season 2026.
 # json: reads/writes the on-disk scrape cache.
 # re: regular expressions.
-# sqlite3: talks to athletics.db.
+# db: this project's own Postgres connection helper (see db.py) -- wraps
+#     psycopg2 with sqlite3-style ergonomics, since this file (and
+#     build_db.py, api.py) were all originally written directly against
+#     sqlite3 before the pipeline moved onto Railway Postgres.
 # sys / time: stdout encoding fix (see below) and time.sleep() for rate limiting.
 # defaultdict: a dict that auto-creates a default value for any missing key
 #              the first time it's accessed (see usages below for exactly
@@ -96,12 +99,13 @@ itself.
 import argparse
 import json
 import re
-import sqlite3
 import sys
 import time
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
+
+import db
 
 # requests: makes the actual HTTP calls to worldathletics.org.
 # BeautifulSoup: parses the HTML responses.
@@ -111,21 +115,13 @@ from bs4 import BeautifulSoup
 # Reusing the exact same name-normalization function build_db.py uses for
 # has.hr athlete names, so a WA competitor name and a has.hr athlete name
 # collapse to the same key when they refer to the same real person.
-from build_db import normalize_name_key
+from build_db import normalize_name_key, PROD_SCHEMA, TEST_SCHEMA
 
 if sys.stdout.encoding.lower() != 'utf-8':
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 BASE_DIR = Path(__file__).parent
-DB_PATH = BASE_DIR / 'athletics.db'
-CACHE_PATH = BASE_DIR / 'wa_ranking_cache.json'
-# --test (see main()) points these at athletics_test.db instead -- the same
-# database build_db.py --test builds from test_data/. A separate cache file
-# keeps the fake test athletes' (mostly empty) WA lookups from mixing into
-# the real cache, and vice versa.
-TEST_DB_PATH = BASE_DIR / 'athletics_test.db'
-TEST_CACHE_PATH = BASE_DIR / 'wa_ranking_test_cache.json'
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 TOPLIST_URL = "https://worldathletics.org/records/toplists"
 
@@ -335,25 +331,52 @@ def parse_toplist_rows(html):
 
 
 class Cache:
-    """Persistent scrape cache, committed to the repo -- must survive both
-    build_db.py's full DB wipe-and-rebuild and fresh GH Actions checkouts,
-    or every weekly run would re-scrape everything from scratch."""
+    """Persistent scrape cache -- a table in the same Postgres database as
+    everything else (see db.py), not a JSON file. Used to be
+    wa_ranking_cache.json, committed to the repo -- but that file kept
+    growing every time a scrape added new keys, exactly like athletics.db
+    did before it, and it just crossed GitHub's hard 100MB-per-file limit
+    and started rejecting every push outright. Same fix as athletics.db:
+    move it into the database that's already there instead of a file in
+    git. Lives in whichever schema `conn`'s search_path is currently set to
+    (see main()), so --test gets its own separate cache in "test_build" the
+    same way every other table does -- no separate cache-file path needed.
+    Must survive both build_db.py's incremental runs and fresh GH Actions
+    checkouts, or every weekly run would re-scrape everything from scratch
+    (a --fresh build_db.py rebuild DOES wipe this along with everything
+    else in its schema, which is fine -- that's a deliberate, rare "start
+    over" operation, not a routine one)."""
 
-    def __init__(self, path):
-        self.path = path
-        if path.exists():
-            self.data = json.loads(path.read_text(encoding='utf-8'))
-        else:
-            self.data = {}
+    TABLE = 'wa_ranking_cache'
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.conn.execute(f'CREATE TABLE IF NOT EXISTS "{self.TABLE}" (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        self.conn.commit()
+        self.data = {
+            row['key']: json.loads(row['value'])
+            for row in self.conn.execute(f'SELECT key, value FROM "{self.TABLE}"')
+        }
+        self._dirty = set()
 
     def get(self, key):
         return self.data.get(key)
 
     def set(self, key, value):
         self.data[key] = value
+        self._dirty.add(key)
 
     def save(self):
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False), encoding='utf-8')
+        if not self._dirty:
+            return
+        rows = [(key, json.dumps(self.data[key], ensure_ascii=False)) for key in self._dirty]
+        self.conn.executemany(
+            f'INSERT INTO "{self.TABLE}"(key, value) VALUES (?, ?) '
+            f'ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+            rows,
+        )
+        self.conn.commit()
+        self._dirty.clear()
 
 
 def fetch_page(group, slug, gender, age_category, season, region_type, region, page, best_only):
@@ -1033,8 +1056,9 @@ def main():
                          help='debug: only process this discipline.name (e.g. "100m"), for a fast, '
                               'easy-to-hand-verify test slice instead of the whole season')
     parser.add_argument('--test', action='store_true',
-                         help='rank athletics_test.db (see build_db.py --test) instead of the '
-                              'real athletics.db, using a separate wa_ranking_test_cache.json')
+                         help='rank the "test_build" Postgres schema (see build_db.py --test) '
+                              'instead of the real "public" schema, using a separate '
+                              'wa_ranking_test_cache.json')
     parser.add_argument('--test-week', type=int,
                          help='required with --test: which --test-week this ranking run '
                               'corresponds to (tags every rank_snapshot row written this run '
@@ -1057,11 +1081,10 @@ def main():
     if args.test_week is not None and not args.test:
         parser.error('--test-week requires --test')
 
-    db_path = TEST_DB_PATH if args.test else DB_PATH
-    cache_path = TEST_CACHE_PATH if args.test else CACHE_PATH
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cache = Cache(cache_path)
+    schema = TEST_SCHEMA if args.test else PROD_SCHEMA
+    conn = db.connect(dict_rows=True)
+    conn.execute(f'SET search_path TO "{schema}"')
+    cache = Cache(conn)
     try:
         # Only bypass the cache (force_refresh=True) for the CURRENT season
         # -- past seasons are finished/final, so their WA toplist results

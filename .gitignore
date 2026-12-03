@@ -3,6 +3,19 @@ __pycache__/
 .claude/
 tablice_sezone/
 
+# The database moved to Railway Postgres (see db.py) -- these SQLite files
+# are no longer read or written by anything in the pipeline. Untracked
+# (not deleted) so a local copy sticks around as a reference/backup.
+athletics.db
+athletics_test.db
+
+# wa_ranking.py's scrape cache also moved into Postgres (the
+# wa_ranking_cache table -- see wa_ranking.Cache), for the same reason:
+# this file kept growing every run and eventually exceeded GitHub's hard
+# 100MB-per-file limit, blocking every push outright.
+wa_ranking_cache.json
+wa_ranking_test_cache.json
+
 # wa_scoring.py / score_agr_2025.py are hard imports of build_db.py (WA-points
 # scoring during the build -- see Loader.scorer), and wa_scoring_cache.json is
 # what lets Scorer() work without the WA scoring-tables PDF itself, which
