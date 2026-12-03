@@ -1,7 +1,20 @@
 __pycache__/
 *.pyc
 .claude/
-tablice_sezone/
+*.log
+athletics_v1_backup.db
+
+# Only the CURRENT season's raw scraped files are tracked -- those are the
+# only ones that ever change (has.hr's past/closed seasons are final and
+# never updated again), so tracking them gives a lightweight week-to-week
+# history of the live season without the repo bloat of ~20 years of static
+# HTML that'll never differ again. klubovi/ (the club directory) is current
+# roster info too, so it's kept alongside the current year for the same
+# reason. NOTE: bump the year below every January once has.hr opens that
+# season's files, or the new year's scrapes will stop being tracked.
+tablice_sezone/*
+!tablice_sezone/klubovi/
+!tablice_sezone/2026/
 
 # The database moved to Railway Postgres (see db.py) -- these SQLite files
 # are no longer read or written by anything in the pipeline. Untracked
