@@ -85,9 +85,14 @@ AGE_GROUP_NAMES = {
 # comments and insignificant whitespace, purely for readability -- without
 # it, all of this would have to be one dense unbroken line. ROW_RE matches
 # one individual-result data line and pulls out its fields by name.
+# The optional "(?:km|m)?" on `mark` is for the ultra time-trial events (1
+# sat/6 sati/12 sati/24 sata) -- those report a DISTANCE covered rather than
+# a time, with the unit written directly onto the number ("17129m",
+# "238,032km") instead of in a separate column. Every other event's mark is
+# pure digits/comma/colon, so this can't misfire elsewhere.
 ROW_RE = re.compile(r'''
     ^\s*
-    (?P<mark>[\d,:]+)
+    (?P<mark>[\d,:]+(?:km|m)?)
     \s+
     (?:(?P<wind>[+-]?\d,\d)\s+)?
     (?P<name>.+?)
@@ -217,6 +222,16 @@ def normalize_mark(mark_raw):
     can't be parsed. E.g. "10,49" -> 10.49, "1:02,15" -> 62.15."""
     if mark_raw is None:
         return None
+    # Ultra time-trial events (1 sat/6 sati/12 sati/24 sata) report a
+    # distance with the unit written directly onto the number ("17129m" in
+    # metres, "238,032km" in kilometres) -- strip it before the normal
+    # time/float parsing below. "km" is checked first since it also ends in
+    # "m". No other event's mark ever carries a letter (see ROW_RE), so this
+    # can't misfire on an actual time or field-event mark.
+    for suffix in ('km', 'm'):
+        if mark_raw.endswith(suffix):
+            mark_raw = mark_raw[:-len(suffix)]
+            break
     if ':' in mark_raw:
         # "M:SS,ss" or "H:MM:SS,ss" -- same minutes/hours-to-seconds
         # conversion pattern used in wa_scoring._mark_to_float and
@@ -260,6 +275,71 @@ DISCIPLINE_RAW_ALIASES = {
         '100 m prepone (h=0,762m/d=8,5m) / 100 m Hurdles (h=0,762m/d=8,5m)',
     '100 m prepone (h=0,762m/d=8,5m / 100 m Hurdles (h=0,762m/d=8,5m)':
         '100 m prepone (h=0,762m/d=8,5m) / 100 m Hurdles (h=0,762m/d=8,5m)',
+
+    # 2002-2008 wrote hurdle height as plain metres with 2 decimals ("0,76m"),
+    # then bare centimetres ("h=76,2"), before settling on "h=0,762m" (metres,
+    # "h=" prefix, 3 decimals) from ~2006 onward -- three notations for the
+    # same real height. Confirmed via each (age group, raw string)'s actual
+    # year range in tablice_sezone/: every variant here occupies a
+    # non-overlapping stretch of years immediately before the next one, for
+    # the same age group and event distance -- i.e. has.hr reformatting the
+    # same height over time, not two heights genuinely in concurrent use
+    # (which does happen -- e.g. dd/100mH's d=8m vs d=8,25m, and jj/110mH's
+    # h=1,067m vs h=0,990m, both left alone since those pairs DO overlap in
+    # year, meaning they're real distinct specs, likely split by gender).
+    # Deliberately NOT merged into the later "h=...m/d=...m" forms (added
+    # from 2009 on) since that would assert a distance-to-first-hurdle value
+    # for years where none was actually recorded.
+    '100 m prepone (0,76m) / 100 m Hurdles (0,76m)':
+        '100 m prepone (h=0,762m) / 100 m Hurdles (h=0,762m)',
+    '100 m prepone (0,76m) / 100 m Hurdles (0,76m) (Ručno mjerenje / Hand timing)':
+        '100 m prepone (h=0,762m) / 100 m Hurdles (h=0,762m)',
+    '100 m prepone(h=76,2) / 100 m Hurdles(H=76,2)':
+        '100 m prepone (h=0,762m) / 100 m Hurdles (h=0,762m)',
+    '100 m prepone (h=76,2) / 100 m Hurdles (h=76,2)':
+        '100 m prepone (h=0,762m) / 100 m Hurdles (h=0,762m)',
+    '100 m prepone (0,84m) / 100 m Hurdles (0,84m)':
+        '100 m prepone (h=0,840m) / 100 m Hurdles (h=0,840m)',
+    '100 m prepone (0,84m) / 100 m Hurdles (0,84m) (Ručno mjerenje / Hand timing)':
+        '100 m prepone (h=0,840m) / 100 m Hurdles (h=0,840m)',
+    '100 m prepone(h=84,0) / 100 m Hurdles(h=84,0)':
+        '100 m prepone (h=0,840m) / 100 m Hurdles (h=0,840m)',
+    '100 m prepone (h=84,0) / 100 m Hurdles (h=84,0)':
+        '100 m prepone (h=0,840m) / 100 m Hurdles (h=0,840m)',
+    '300 m prepone (0,76m) / 300 m Hurdles (0,76m)':
+        '300 m prepone (h=0,762m) / 300 m Hurdles (h=0,762m)',
+    '300 m prepone (0,76m) / 300 m Hurdles (0,76m) (Ručno mjerenje / Hand timing)':
+        '300 m prepone (h=0,762m) / 300 m Hurdles (h=0,762m)',
+    '300 m prepone(h=76,2) / 300 m Hurdles(H=76,2)':
+        '300 m prepone (h=0,762m) / 300 m Hurdles (h=0,762m)',
+    '300 m prepone(h=76,2) / 300 m Hurdles(h=76,2)':
+        '300 m prepone (h=0,762m) / 300 m Hurdles (h=0,762m)',
+    '300 m prepone (h=76,2) / 300 m Hurdles (h=76,2)':
+        '300 m prepone (h=0,762m) / 300 m Hurdles (h=0,762m)',
+    '300 m prepone (0,84m) / 300 m Hurdles (0,84m)':
+        '300 m prepone (h=0,840m) / 300 m Hurdles (h=0,840m)',
+    '300 m prepone (0,84m) / 300 m Hurdles (0,84m) (Ručno mjerenje / Hand timing)':
+        '300 m prepone (h=0,840m) / 300 m Hurdles (h=0,840m)',
+    '300 m prepone (h=84,0) / 300 m Hurdles (h=84,0)':
+        '300 m prepone (h=0,840m) / 300 m Hurdles (h=0,840m)',
+    '300 m prepone (h=84,0) / 300 m Hurdles(h=84,0)':
+        '300 m prepone (h=0,840m) / 300 m Hurdles (h=0,840m)',
+    '400 m prepone (0,84m) / 400 m Hurdles (0,84m)':
+        '400 m prepone (h=0,840m) / 400 m Hurdles (h=0,840m)',
+    '400 m prepone (h=84,0) / 400 m Hurdles (h=84,0)':
+        '400 m prepone (h=0,840m) / 400 m Hurdles (h=0,840m)',
+    '400 m prepone(h=84,0) / 400 m Hurdles(h=84,0)':
+        '400 m prepone (h=0,840m) / 400 m Hurdles (h=0,840m)',
+    '110 m prepone (0,91m) / 110 m Hurdles (0,91m)':
+        '110 m prepone (h=0,914m) / 110 m Hurdles (h=0,914m)',
+    '110 m prepone (h=91,4) / 110 m Hurdles (h=91,4)':
+        '110 m prepone (h=0,914m) / 110 m Hurdles (h=0,914m)',
+    '110 m prepone(h=91,4) / 110 m Hurdles(h=91,4)':
+        '110 m prepone (h=0,914m) / 110 m Hurdles (h=0,914m)',
+    # 990mm vs 991mm is a rounding tweak to the same jj/110mH women's height,
+    # not a different spec -- non-overlapping years (2006-2008 vs 2009-2026).
+    '110 m prepone (h=0,990m) / 110 m Hurdles (h=0,990m)':
+        '110 m prepone (h=0,991m) / 110 m Hurdles (h=0,991m)',
 }
 
 # 'kadeti' (dd) always uses the h=0,762m/d=8m spec for 60mH in every other year -- their one
@@ -443,7 +523,7 @@ def parse_standard_file(path):
         # again means "at most one split" -- so this grabs just the first
         # whitespace-separated token off the front of the line.
         first_token = line.strip().split(None, 1)[0]
-        starts_numeric = bool(re.match(r'^[\d,:]+$', first_token))
+        starts_numeric = bool(re.match(r'^[\d,:]+(?:km|m)?$', first_token))
 
         if not starts_numeric and ' - ' in line:
             header = _parse_header(line)

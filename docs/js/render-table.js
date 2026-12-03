@@ -5,12 +5,14 @@
 // caller that already built rows in a deliberate order, like
 // athleteCareer.html's "most years first," can pass order=[] to keep that
 // order instead of DataTables silently re-sorting column 0 ascending on
-// load. Clicking a header still sorts interactively either way -- this only
-// changes what's shown before the user clicks anything.
-function initDataTable(order = [[0, 'asc']]) {
+// load. Clicking a header still sorts interactively either way (unless
+// `ordering: false` is passed, e.g. clubStatistics.html's ranking table,
+// which should only ever be in WA-points rank order) -- this only changes
+// what's shown before the user clicks anything.
+function initDataTable(order = [[0, 'asc']], { ordering = true } = {}) {
   const table = $("#DataTable").DataTable({
     paging: false,
-    ordering: true,
+    ordering,
     info: false,
     searching: false,
     order,
@@ -28,7 +30,7 @@ function initDataTable(order = [[0, 'asc']]) {
 // Builds a plain Bootstrap table from an array of row objects + a column
 // spec, then wires it up via initDataTable(). Used for flat (one row per
 // record) tables; see athleteCareer.html for the pivoted variant.
-function renderDataTable(rows, columns) {
+function renderDataTable(rows, columns, { ordering = true } = {}) {
   $("#DataTableDiv").empty();
   $(".buttons-excel").remove();
 
@@ -42,10 +44,10 @@ function renderDataTable(rows, columns) {
   }).join("");
 
   $("#DataTableDiv").append(
-    `<table id="DataTable" class="table table-bordered table-striped border-dark table-primary">
+    `<table id="DataTable" class="table app-table table-hover align-middle">
        <thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
      </table>`
   );
 
-  initDataTable();
+  initDataTable(undefined, { ordering });
 }

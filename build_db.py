@@ -98,7 +98,9 @@ HIGHER_IS_BETTER_KEYWORDS = (
     'Dalj', 'Disk', 'Kladivo', 'Koplje', 'Kugla', 'Loptica', 'Motka', 'Troskok',
     'Vis', 'Vortex',
     'Desetoboj', 'Osmoboj', 'Petoboj', 'Sedmoboj', 'Četveroboj', 'Šestoboj', 'Troboj',
-    '24 sata',
+    # Ultra time-trial events: the mark is a distance covered in a fixed
+    # time, not a time itself, so more is better (see normalize_mark).
+    '1 sat', '6 sati', '12 sati', '24 sata',
 )
 
 # Representative/national or regional teams show up with these prefixes in relay team names
@@ -540,8 +542,23 @@ class Loader:
             print(f"  WARN {name} ({year}): conflicting club codes in same season, "
                   f"keeping first seen")
 
-    def get_discipline_id(self, raw_name, age_group_code, gender, indoor):
+    def get_discipline_id(self, raw_name, age_group_code, gender, indoor, non_club_relay=False):
         name = normalize_discipline_name(raw_name, age_group_code)
+        # Mixed-gender relays (has.hr header says "Mixed", gender='X') used to
+        # fall straight into `female = gender == 'F'` -> False, silently
+        # dumping them into the MEN'S "4x100m"/"4x400m" bucket (wrong results
+        # AND wa_points always None, since gender 'X' matches neither of the
+        # Scorer's 'M'/'F' tables). Giving them their own discipline name
+        # keeps them out of the men's bucket entirely; see _score_gender
+        # below for why scoring them still works despite the WA mixed-relay
+        # table only existing under 'M'/'F' keys internally.
+        if gender == 'X':
+            name += ' (mix)'
+        # Same idea for a non-club relay (e.g. "REPREZENTACIJA HRVATSKE") --
+        # keep it out of the club's own "4x100m" record bucket, but still
+        # give it a named, visible discipline instead of just excluding it.
+        if non_club_relay:
+            name += ' - ne klubska'
         female = gender == 'F'
         key = (name, female, indoor)
         entry = self.discipline_cache.get(key)
@@ -601,17 +618,31 @@ class Loader:
         own category), so `INSERT OR IGNORE INTO raceathlete(race_id, athlete_id)` naturally
         collapses re-listings into the single existing row via UNIQUE(race_id, athlete_id)."""
         season_id = self.get_season_id(row.year)
+        # Computed up front (not just inside the relay branch below) since
+        # get_discipline_id needs to know it too, to route a non-club relay
+        # into its own "... - ne klubska" discipline rather than the club's.
+        club_team = row.is_relay and is_club_team(row.relay_team_name)
         discipline_id, disc_name = self.get_discipline_id(
             row.discipline, row.age_group_code, row.gender, row.indoor,
+            non_club_relay=row.is_relay and not club_team,
         )
         mark_value = normalize_mark(row.mark_raw)
 
         wa_column = resolve_column(row.discipline, row.gender, row.age_group_code, row.indoor)
         wa_points = None
         if wa_column:
-            self.maybe_populate_wapoint(discipline_id, wa_column, row.gender)
+            # Mixed relays (gender='X') score against the WA mixed-relay
+            # table, which is gender-symmetric (identical mark->points for
+            # men's and women's books alike) and so was only ever cached
+            # under 'M'/'F' keys like every other column -- 'X' itself isn't
+            # a real key in Scorer.tables, so it's normalized to 'M' here
+            # purely for this lookup. get_discipline_id above still saw the
+            # real 'X', which is what keeps mixed relays in their own
+            # discipline bucket.
+            score_gender = 'M' if row.gender == 'X' else row.gender
+            self.maybe_populate_wapoint(discipline_id, wa_column, score_gender)
             if mark_value is not None:
-                wa_points = self.scorer.score(row.gender, wa_column, mark_value)
+                wa_points = self.scorer.score(score_gender, wa_column, mark_value)
 
         if not row.is_relay:
             # --- Individual result branch ---
@@ -651,7 +682,6 @@ class Loader:
                         row.perf_date, row.location)
             race_id = self.race_cache.get(race_key)
             if race_id is None:
-                club_team = is_club_team(row.relay_team_name)
                 cur = self.conn.execute(
                     'INSERT INTO race(season_id, discipline_id, wind, wind_assisted, '
                     'exclude_from_ranking, info, mark, mark_value, city, date, wa_points, '

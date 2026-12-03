@@ -11,6 +11,9 @@ environment variable before starting uvicorn, e.g.:
 """
 # os: used here just to read the ATHLETICS_DB_PATH environment variable.
 import os
+# re: used by discipline_sort_key to pull the distance/weight numbers out of
+# discipline names (e.g. the "110" out of "110 m prepone").
+import re
 # sqlite3: Python's built-in database driver for SQLite files.
 import sqlite3
 # defaultdict: used to group rank_snapshot rows by raceathlete_id.
@@ -106,6 +109,97 @@ def resolve_season_year(conn, year: Optional[int]) -> Optional[int]:
     if row is None:
         raise HTTPException(404, f"no season for year {year}")
     return row['id']
+
+
+# has.hr's own season-result tables list events in a fixed program order --
+# running (by distance), walks, hurdles, steeplechase, jumps, throws,
+# combined events, then relays -- rather than alphabetically. Extracted by
+# reading that order straight off a scraped page (tablice_sezone/2025/ssm25.html)
+# rather than guessing, since "100m, 1000m, 110 m prepone, 1500m, 150m, ..."
+# is what plain alphabetical sorting of discipline names looks like.
+_CATEGORY_RUNNING, _CATEGORY_WALK, _CATEGORY_HURDLE, _CATEGORY_STEEPLE, \
+    _CATEGORY_JUMP, _CATEGORY_THROW, _CATEGORY_COMBINED, _CATEGORY_RELAY = range(8)
+
+_JUMP_ORDER = {"Dalj": 0, "Vis": 1, "Troskok": 2, "Motka": 3}
+_THROW_ORDER = {"Kugla": 0, "Disk": 1, "Koplje": 2, "Kladivo": 3, "Vortex": 4, "Loptica": 5}
+_COMBINED_ORDER = {
+    "Troboj": 0, "Četveroboj": 1, "Petoboj": 2, "Šestoboj": 3,
+    "Sedmoboj": 4, "Osmoboj": 5, "Desetoboj": 6,
+}
+_RELAY_ORDER = {"4x60m": 0, "4x100m": 1, "4x200m": 2, "4x300m": 3, "4x400m": 4, "4x800m": 5}
+
+_WEIGHT_RE = re.compile(r"([\d,.]+)\s*(kg|g)\b", re.IGNORECASE)
+
+
+def _implement_weight_kg(name: str) -> float:
+    """Throw implement weight in kg, however it's written ("(4 kg)" or
+    "(600 g)", or even without parentheses like "Loptica 200 g") -- so
+    weight variants of the same implement still sort lightest-to-heaviest
+    instead of all collapsing to the same spot."""
+    match = _WEIGHT_RE.search(name)
+    if not match:
+        return 0.0
+    value = float(match.group(1).replace(",", "."))
+    return value / 1000 if match.group(2).lower() == "g" else value
+
+
+def _distance_key(name: str) -> float:
+    """Best-effort distance in metres for a running/walk/hurdle/steeplechase
+    discipline name, so those sort by actual distance instead of as text.
+    Handles the named ones (Milja/"2 milje", Polumaraton, Maraton) and
+    hour-based ultra time-trials ("24 sata") specially, since those don't
+    start with a metre count the way "100m" or "10 km (cesta)" do.
+    Unrecognised names sort last within their category rather than raising."""
+    lower = name.lower()
+    if "milj" in lower:  # "Milja" (1 mile) or "2 milje" (2 miles)
+        num_match = re.match(r"(\d+)", name)
+        return (int(num_match.group(1)) if num_match else 1) * 1609
+    if "polumaraton" in lower:  # check before "maraton" -- it's a substring of this
+        return 21097
+    if "maraton" in lower:
+        return 42195
+    if lower.startswith("1 sat"):  # has.hr places this between Maraton and 50 km specifically
+        return 45000
+    if re.search(r"\bsat", lower):  # "6 sati" / "12 sati" / "24 sata" -- after 50km/100km
+        hour_match = re.match(r"(\d+)", name)
+        hours = int(hour_match.group(1)) if hour_match else 1
+        return 1_000_000 + hours  # always after every real distance event
+    km_match = re.match(r"(\d+(?:[.,]\d+)?)\s*km", lower)
+    if km_match:
+        return float(km_match.group(1).replace(",", ".")) * 1000
+    m_match = re.match(r"(\d+)", name)
+    if m_match:
+        return int(m_match.group(1))
+    return float("inf")
+
+
+def discipline_sort_key(name: str):
+    """Sort key reproducing has.hr's event program order (see the constants
+    above) instead of plain alphabetical order. `base_word` is the first
+    word of `name` with any trailing "(...)" qualifier -- implement weight,
+    hurdle height, zone rule -- stripped first, so e.g. "Kugla (4 kg)" and
+    the malformed "Loptica 200 g" (no parentheses) still match their plain
+    "Kugla"/"Loptica" dict entry."""
+    lower = name.lower()
+    base_word = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip().split(" ")[0]
+
+    if base_word in _COMBINED_ORDER:
+        return (_CATEGORY_COMBINED, _COMBINED_ORDER[base_word], 0, name)
+    if base_word in _JUMP_ORDER:
+        return (_CATEGORY_JUMP, _JUMP_ORDER[base_word], 1 if "zona" in lower else 0, name)
+    if base_word in _THROW_ORDER:
+        return (_CATEGORY_THROW, _THROW_ORDER[base_word], _implement_weight_kg(name), name)
+    # Relays: "4x100m"-style and dash-separated medley legs ("100-200-300-400m"),
+    # plus anything explicitly named a "štafeta" (relay).
+    if re.match(r"^\d+(x\d+|-\d+)+", lower) or "štafeta" in lower or "stafeta" in lower:
+        return (_CATEGORY_RELAY, _RELAY_ORDER.get(base_word, 99), 0, name)
+    if "zapreke" in lower or "zapr." in lower:
+        return (_CATEGORY_STEEPLE, _distance_key(name), 0, name)
+    if "prepone" in lower:
+        return (_CATEGORY_HURDLE, _distance_key(name), 0, name)
+    if "hodanje" in lower:
+        return (_CATEGORY_WALK, _distance_key(name), 0, name)
+    return (_CATEGORY_RUNNING, _distance_key(name), 0, name)
 
 
 @app.get("/seasons")
@@ -322,8 +416,8 @@ def _individual_best_scores(conn, club_id, season_id):
     `UNIQUE(name, female, indoor)` schema constraint), so grouping on it alone
     reproduces that script's (discipline, indoor) split for free. Relays are
     excluded (`r.info IS NULL` -- only relay races have team-name info set, see
-    build_db.py's load_row) since a relay score isn't one athlete's own
-    performance. Relies on race.wa_points already being computed at build time
+    build_db.py's load_row); see _relay_best_scores for those. Relies on
+    race.wa_points already being computed at build time
     (Loader.maybe_populate_wapoint / Scorer.score), so no WA-column mapping
     needs to be re-derived here -- unscored (non-"standard") disciplines are
     naturally excluded since their wa_points is NULL.
@@ -352,18 +446,68 @@ def _individual_best_scores(conn, club_id, season_id):
         current = best.get(key)
         if current is None or row['wa_points'] > current['wa_points']:
             best[key] = row
+    return [dict(r) for r in best.values()]
 
-    # A generator expression `(dict(r) for r in best.values())` is like a
-    # list comprehension but produces items one at a time instead of
-    # building the whole list upfront -- sorted() consumes it fully anyway
-    # here, so the practical effect is the same as a list comprehension, but
-    # it's a common enough style to be worth recognizing.
-    ranked = sorted((dict(r) for r in best.values()), key=lambda r: -r['wa_points'])
+
+def _relay_best_scores(conn, club_id, season_id):
+    """One row per discipline -- this club's best-scoring relay result for
+    the season (e.g. its fastest 4x100m), with every leg runner's name
+    combined into one 'athlete_name' field instead of a single athlete_id:
+    a relay result belongs to the whole team, not one athlete, the same way
+    club records' racecord listing treats it. A relay race already only
+    reaches this query via a leg runner who's on this club's roster that
+    season (the clubathlete join, same mechanism _individual_best_scores
+    uses) -- the other legs don't need to be club members too.
+
+    r.is_club_team = 1 excludes national/representative-team relays (e.g.
+    "REPREZENTACIJA HRVATSKE", given its own "... - ne klubska" discipline
+    by build_db.get_discipline_id) -- unlike club records, where those are
+    shown as a clearly separate line for visibility, a club's own ranking
+    shouldn't credit it with a result that wasn't run representing the
+    club."""
+    rows = conn.execute("""
+        SELECT DISTINCT r.id AS race_id, d.id AS discipline_id, d.name AS discipline,
+               d.indoor, r.mark, r.mark_value, r.date, r.city, r.wa_points
+        FROM clubathlete ca
+        JOIN raceathlete ra ON ra.athlete_id = ca.athlete_id
+        JOIN race r ON r.id = ra.race_id AND r.season_id = ca.season_id
+        JOIN discipline d ON d.id = r.discipline_id
+        WHERE ca.club_id = ? AND ca.season_id = ?
+          AND r.info IS NOT NULL AND r.wa_points IS NOT NULL AND r.is_club_team = 1
+    """, (club_id, season_id)).fetchall()
+
+    best = {}
+    for row in rows:
+        key = row['discipline_id']
+        current = best.get(key)
+        if current is None or row['wa_points'] > current['wa_points']:
+            best[key] = row
+
+    results = []
+    for row in best.values():
+        legs = conn.execute("""
+            SELECT a.name FROM raceathlete ra
+            JOIN athlete a ON a.id = ra.athlete_id
+            WHERE ra.race_id = ?
+            ORDER BY a.name
+        """, (row['race_id'],)).fetchall()
+        d = dict(row)
+        d['athlete_id'] = None
+        d['athlete_name'] = ', '.join(leg['name'] for leg in legs)
+        results.append(d)
+    return results
+
+
+def _assign_competition_ranks(rows):
+    """Sorts by WA points descending and assigns "standard competition
+    ranking" numbers: ties share the same rank, and the next distinct score
+    resumes at its true position (1, 2, 2, 4, ...) rather than a dense
+    sequence (1, 2, 2, 3, ...). Shared between individual and relay results
+    so a club's best performances -- whichever kind -- rank together in one
+    list."""
+    ranked = sorted(rows, key=lambda r: -r['wa_points'])
     prev_points, rank = None, 0
     for i, r in enumerate(ranked, 1):
-        # Standard "competition ranking": ties share the same rank number,
-        # and the next distinct score resumes at its true position (1, 2, 2,
-        # 4, ...) rather than a dense sequence (1, 2, 2, 3, ...).
         if r['wa_points'] != prev_points:
             rank = i
         r['rank'] = rank
@@ -373,9 +517,11 @@ def _individual_best_scores(conn, club_id, season_id):
 
 @app.get("/clubs/{short_name}/statistics")
 def get_club_statistics(short_name: str, year: int = Query(..., description="season year")):
-    """Roster size, races entered, plus a scored individual ranking list for
-    a club in one season -- see _individual_best_scores for why WA points
-    aren't just summed/averaged over every raceathlete row."""
+    """A scored ranking list for a club in one season -- the club's best
+    individual result per discipline plus its best relay result per
+    discipline (see _individual_best_scores / _relay_best_scores for why WA
+    points aren't just summed/averaged over every raceathlete row), ranked
+    together by WA points."""
     # `Query(..., description=...)` marks `year` as a REQUIRED query-string
     # parameter (the `...` -- Python's "Ellipsis" object -- means "no
     # default, this must be supplied") and attaches a description that shows
@@ -385,42 +531,15 @@ def get_club_statistics(short_name: str, year: int = Query(..., description="sea
         club_id = get_club_id(conn, short_name)
         season_id = resolve_season_year(conn, year)
 
-        # fetchone() on a `SELECT COUNT(*)` returns a single row containing
-        # one column; [0] grabs that first (and only) value directly instead
-        # of going through the row['colname'] name-based access used
-        # elsewhere in this file.
-        roster = conn.execute("""
-            SELECT COUNT(*) FROM clubathlete WHERE club_id = ? AND season_id = ?
-        """, (club_id, season_id)).fetchone()[0]
-
-        rows = conn.execute("""
-            SELECT ra.race_id
-            FROM clubathlete ca
-            JOIN raceathlete ra ON ra.athlete_id = ca.athlete_id
-            JOIN race r ON r.id = ra.race_id AND r.season_id = ca.season_id
-            WHERE ca.club_id = ? AND ca.season_id = ?
-        """, (club_id, season_id)).fetchall()
-
-        # A set comprehension `{... for ... in ...}` -- same idea as a list
-        # comprehension, but the curly braces build a set, which
-        # automatically collapses duplicate race_ids (a relay race can
-        # produce multiple raceathlete rows, one per club member on that
-        # relay leg, but it's still only one physical race).
-        distinct_races = {row['race_id'] for row in rows}
-
-        ranking = _individual_best_scores(conn, club_id, season_id)
+        individual = _individual_best_scores(conn, club_id, season_id)
+        relay = _relay_best_scores(conn, club_id, season_id)
+        ranking = _assign_competition_ranks(individual + relay)
         points = [r['wa_points'] for r in ranking]
 
         return {
             "club": short_name,
             "year": year,
-            "athletes": roster,
-            "races_entered": len(distinct_races),
             "wa_points_total": sum(points),
-            # A ternary guarding against division by zero: only compute the
-            # average if there's at least one scored result, else report
-            # None (which FastAPI serializes as JSON `null`).
-            "wa_points_avg": (sum(points) / len(points)) if points else None,
             "ranking": ranking,
         }
     finally:
@@ -433,8 +552,10 @@ def get_club_records(short_name: str, year: Optional[int] = None):
 
     If `year` is omitted, considers every season the athlete was on the
     club's roster (all-time record); otherwise scoped to that one season.
-    National/representative-team relay races (race.is_club_team = 0) are
-    excluded — they belong to the country, not the club.
+    National/representative-team relay races (race.is_club_team = 0) get
+    their own "... - ne klubska" discipline (see build_db.get_discipline_id),
+    so they show up here as a clearly separate record rather than either
+    being excluded or conflating with the club's own relay result.
     """
     # `year: Optional[int] = None` makes this an OPTIONAL query parameter --
     # unlike /statistics above, calling this endpoint with no ?year=... at
@@ -454,7 +575,7 @@ def get_club_records(short_name: str, year: Optional[int] = None):
             JOIN discipline d ON d.id = r.discipline_id
             JOIN athlete a ON a.id = ra.athlete_id
             JOIN season s ON s.id = r.season_id
-            WHERE ca.club_id = ? AND r.mark_value IS NOT NULL AND r.is_club_team = 1
+            WHERE ca.club_id = ? AND r.mark_value IS NOT NULL
         """
         params = [club_id]
         if season_id is not None:
@@ -480,11 +601,12 @@ def get_club_records(short_name: str, year: Optional[int] = None):
                 best[key] = row
 
         # Sort by a tuple key: primary sort on `indoor` (False/0 sorts
-        # before True/1, so outdoor records list first), secondary sort
-        # alphabetically by discipline name for ties on that first key.
+        # before True/1, so outdoor records list first), secondary sort by
+        # discipline_sort_key -- has.hr's own event program order -- for
+        # ties on that first key.
         records = sorted(
             (dict(row) for row in best.values()),
-            key=lambda r: (r['indoor'], r['discipline']),
+            key=lambda r: (r['indoor'], discipline_sort_key(r['discipline'])),
         )
         return {"club": short_name, "year": year, "records": records}
     finally:

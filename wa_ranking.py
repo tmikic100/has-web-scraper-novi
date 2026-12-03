@@ -683,6 +683,50 @@ def get_target_rows(conn, season_year, discipline_name=None):
     """, (season_year, discipline_name, discipline_name)).fetchall()
 
 
+NATIONAL_SNAPSHOT_COLS = [
+    'national_rank_senior', 'national_rank_u23', 'national_rank_u20',
+    'national_rank_u18', 'national_rank_u16', 'national_rank_u14',
+]
+INTERNATIONAL_SNAPSHOT_COLS = [
+    'world_rank_senior', 'world_rank_u23', 'world_rank_u20', 'world_rank_u18',
+    'europe_rank_senior', 'europe_rank_u23', 'europe_rank_u20', 'europe_rank_u18',
+]
+
+
+def fetch_latest_snapshots(conn, raceathlete_ids):
+    """One row per id in `raceathlete_ids` -- whichever existing rank_snapshot
+    row for it has the highest `id` (snapshots are only ever appended in
+    chronological scrape order, never backfilled, so the highest id is
+    always the most recent one). An id with no snapshot at all yet is simply
+    absent from the returned dict. Used to skip writing a new snapshot whose
+    rank columns are identical to the last one on file -- otherwise an
+    athlete whose rank never changes accumulates one redundant row per
+    scrape forever (42 weeks of an unchanged rank instead of just the one
+    snapshot from when it was first recorded)."""
+    if not raceathlete_ids:
+        return {}
+    placeholders = ','.join('?' * len(raceathlete_ids))
+    rows = conn.execute(f"""
+        SELECT rs.* FROM rank_snapshot rs
+        JOIN (
+            SELECT raceathlete_id, MAX(id) AS max_id
+            FROM rank_snapshot
+            WHERE raceathlete_id IN ({placeholders})
+            GROUP BY raceathlete_id
+        ) latest ON latest.max_id = rs.id
+    """, raceathlete_ids).fetchall()
+    return {row['raceathlete_id']: row for row in rows}
+
+
+def _unchanged(latest_row, cols, new_values):
+    """True if every one of `cols` (in the same order as `new_values`) in
+    the existing snapshot row already matches -- i.e. writing a new
+    snapshot this run would be a pure duplicate of the last one on file."""
+    if latest_row is None:
+        return False  # never snapshotted before -- always write the first one
+    return all(latest_row[col] == val for col, val in zip(cols, new_values))
+
+
 def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, discipline_name=None,
                      scrape_date=None, scrape_week=None, scope='all'):
     """The main driver: fetches every eligible race for the season, groups
@@ -886,48 +930,86 @@ def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, d
         else:
             conflict_cols, conflict_where = "raceathlete_id, scrape_week", "scrape_week IS NOT NULL"
 
-        if do_national:
-            conn.executemany(f"""
-                INSERT INTO rank_snapshot(
-                    raceathlete_id, scrape_date, scrape_week,
-                    national_rank_senior, national_rank_u23, national_rank_u20,
-                    national_rank_u18, national_rank_u16, national_rank_u14
-                ) VALUES (?,?,?, ?,?,?,?,?,?)
-                ON CONFLICT({conflict_cols}) WHERE {conflict_where} DO UPDATE SET
-                    national_rank_senior = excluded.national_rank_senior,
-                    national_rank_u23 = excluded.national_rank_u23,
-                    national_rank_u20 = excluded.national_rank_u20,
-                    national_rank_u18 = excluded.national_rank_u18,
-                    national_rank_u16 = excluded.national_rank_u16,
-                    national_rank_u14 = excluded.national_rank_u14
-            """, [
+        # Skip writing a snapshot row (per scope) when it would be an exact
+        # duplicate of the raceathlete's last one on file -- an unchanged
+        # rank should only ever appear once in rank_snapshot (from whenever
+        # it was first recorded), not once per scrape forever. The
+        # raceathlete UPDATEs above are unaffected (a rank's "current" value
+        # should always be set, whether or not it changed); this only
+        # trims the historical log.
+        #
+        # Fetched once, for both scopes, BEFORE either INSERT below runs:
+        # if scope='all' and national's insert ran first and actually wrote
+        # (because it changed), MAX(id) for that raceathlete would otherwise
+        # start pointing at the row it *just* inserted this run -- a
+        # same-connection SELECT sees its own uncommitted writes -- which
+        # has NULL international columns (national's insert never touched
+        # them) and would make international wrongly think "it changed"
+        # (NULL != a real rank) even when it didn't.
+        latest = fetch_latest_snapshots(conn, list({
+            raceathlete_id
+            for raceathlete_id, _ in national_updates
+        } | {
+            raceathlete_id
+            for raceathlete_id, _, _ in international_updates
+        }))
+
+        if do_national and national_updates:
+            national_snapshot_rows = [
                 (raceathlete_id, scrape_date, scrape_week,
                  nat.get('senior'), nat.get('u23'), nat.get('u20'), nat.get('u18'),
                  nat.get('u16'), nat.get('u14'))
                 for raceathlete_id, nat in national_updates
-            ])
-        if do_international:
-            conn.executemany(f"""
-                INSERT INTO rank_snapshot(
-                    raceathlete_id, scrape_date, scrape_week,
-                    world_rank_senior, world_rank_u23, world_rank_u20, world_rank_u18,
-                    europe_rank_senior, europe_rank_u23, europe_rank_u20, europe_rank_u18
-                ) VALUES (?,?,?, ?,?,?,?, ?,?,?,?)
-                ON CONFLICT({conflict_cols}) WHERE {conflict_where} DO UPDATE SET
-                    world_rank_senior = excluded.world_rank_senior,
-                    world_rank_u23 = excluded.world_rank_u23,
-                    world_rank_u20 = excluded.world_rank_u20,
-                    world_rank_u18 = excluded.world_rank_u18,
-                    europe_rank_senior = excluded.europe_rank_senior,
-                    europe_rank_u23 = excluded.europe_rank_u23,
-                    europe_rank_u20 = excluded.europe_rank_u20,
-                    europe_rank_u18 = excluded.europe_rank_u18
-            """, [
+                if not _unchanged(
+                    latest.get(raceathlete_id), NATIONAL_SNAPSHOT_COLS,
+                    (nat.get('senior'), nat.get('u23'), nat.get('u20'), nat.get('u18'),
+                     nat.get('u16'), nat.get('u14')),
+                )
+            ]
+            if national_snapshot_rows:
+                conn.executemany(f"""
+                    INSERT INTO rank_snapshot(
+                        raceathlete_id, scrape_date, scrape_week,
+                        national_rank_senior, national_rank_u23, national_rank_u20,
+                        national_rank_u18, national_rank_u16, national_rank_u14
+                    ) VALUES (?,?,?, ?,?,?,?,?,?)
+                    ON CONFLICT({conflict_cols}) WHERE {conflict_where} DO UPDATE SET
+                        national_rank_senior = excluded.national_rank_senior,
+                        national_rank_u23 = excluded.national_rank_u23,
+                        national_rank_u20 = excluded.national_rank_u20,
+                        national_rank_u18 = excluded.national_rank_u18,
+                        national_rank_u16 = excluded.national_rank_u16,
+                        national_rank_u14 = excluded.national_rank_u14
+                """, national_snapshot_rows)
+        if do_international and international_updates:
+            international_snapshot_rows = [
                 (raceathlete_id, scrape_date, scrape_week,
                  w.get('senior'), w.get('u23'), w.get('u20'), w.get('u18'),
                  eu.get('senior'), eu.get('u23'), eu.get('u20'), eu.get('u18'))
                 for raceathlete_id, w, eu in international_updates
-            ])
+                if not _unchanged(
+                    latest.get(raceathlete_id), INTERNATIONAL_SNAPSHOT_COLS,
+                    (w.get('senior'), w.get('u23'), w.get('u20'), w.get('u18'),
+                     eu.get('senior'), eu.get('u23'), eu.get('u20'), eu.get('u18')),
+                )
+            ]
+            if international_snapshot_rows:
+                conn.executemany(f"""
+                    INSERT INTO rank_snapshot(
+                        raceathlete_id, scrape_date, scrape_week,
+                        world_rank_senior, world_rank_u23, world_rank_u20, world_rank_u18,
+                        europe_rank_senior, europe_rank_u23, europe_rank_u20, europe_rank_u18
+                    ) VALUES (?,?,?, ?,?,?,?, ?,?,?,?)
+                    ON CONFLICT({conflict_cols}) WHERE {conflict_where} DO UPDATE SET
+                        world_rank_senior = excluded.world_rank_senior,
+                        world_rank_u23 = excluded.world_rank_u23,
+                        world_rank_u20 = excluded.world_rank_u20,
+                        world_rank_u18 = excluded.world_rank_u18,
+                        europe_rank_senior = excluded.europe_rank_senior,
+                        europe_rank_u23 = excluded.europe_rank_u23,
+                        europe_rank_u20 = excluded.europe_rank_u20,
+                        europe_rank_u18 = excluded.europe_rank_u18
+                """, international_snapshot_rows)
 
         # Commit (and save the scrape cache) after EVERY group, not just once
         # at the very end -- this scan can run for a long time (many

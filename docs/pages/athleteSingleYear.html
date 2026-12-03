@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Athlete single year — Athletics DB</title>
 <link href="../css/bootstrap.min.css" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="../css/theme.css" rel="stylesheet">
 <script src="../js/jquery-3.6.1.min.js"></script>
 <script src="../js/datatables.min.js"></script>
 <script src="../js/config.js"></script>
@@ -15,6 +19,10 @@
 <div id="navbar"></div>
 
 <div class="p-3 m-0 border-0">
+  <div class="page-header">
+    <h4 class="mb-1">Athlete single year</h4>
+    <p class="text-muted mb-0">One athlete's results for a single season.</p>
+  </div>
   <div class="row mb-3">
     <div class="input-group mb-1 autocomplete">
       <span class="input-group-text">Athlete name:</span>
@@ -39,7 +47,15 @@
     </div>
   </div>
 
-  <div class="row">
+  <ul class="nav nav-tabs" id="surfaceTabs">
+    <li class="nav-item">
+      <button type="button" class="nav-link active" id="tabOutdoorBtn">Outdoor</button>
+    </li>
+    <li class="nav-item" id="tabDvoranaItem" style="display:none;">
+      <button type="button" class="nav-link" id="tabDvoranaBtn">Dvorana</button>
+    </li>
+  </ul>
+  <div class="row mt-2">
     <div class="col">
       <div id="DataTableDiv" class="table-responsive-sm"></div>
     </div>
@@ -48,6 +64,7 @@
 
 <script type="module">
 import { setupSearch } from "../js/search-input.js";
+import { disciplineCompare } from "../js/discipline-order.js";
 
 $(function () {
   $("#navbar").load("../templates/navbar.html", function () {
@@ -56,11 +73,21 @@ $(function () {
 });
 
 let athleteId = null;
+let lastResults = null;
+let activeSurface = "outdoor"; // "outdoor" or "indoor" -- which tab is showing
 
-// The 14 rank columns api.py returns both as a race's "current" flat value
-// and, per wa_ranking.py's rank_snapshot table, as row.rank_history (one
-// entry per past scrape, oldest first) -- see RANK_FIELDS reused below both
-// to flatten that history and to build the matching COLUMNS entries.
+// Switches tabs without triggering a re-render -- used by renderGroupedTable
+// itself to fall back to Outdoor when Dvorana has nothing to show, where
+// re-rendering again would recurse.
+function setActiveSurfaceSilently(surface) {
+  activeSurface = surface;
+  document.getElementById("tabOutdoorBtn").classList.toggle("active", surface === "outdoor");
+  document.getElementById("tabDvoranaBtn").classList.toggle("active", surface === "indoor");
+}
+
+// The 14 rank columns api.py returns on each race as its "current" (i.e.
+// last-known) flat value -- the full rank_snapshot history also comes back
+// as row.rank_history, but this page only ever shows the current value.
 const RANK_FIELDS = [
   ["national_rank_senior", "National rank (senior)"],
   ["national_rank_u23", "National rank (U23)"],
@@ -83,9 +110,10 @@ const RANK_FIELDS = [
 // overwriting it (that's how progression stays visible). This groups
 // results by discipline, picks the best mark in each group as the season
 // best (SB) to show on the always-visible summary row, and stashes every
-// race + rank_snapshot combination underneath as a collapsible detail
-// table so the week-by-week progression is one click away instead of
-// cluttering the main view.
+// race for that discipline underneath as a collapsible detail list --
+// each race's own mark plus its last-known ranking, in date order, so the
+// season's progression is one click away instead of cluttering the main
+// view.
 function bestRace(races) {
   return races.reduce((best, r) => {
     if (!best) return r;
@@ -109,83 +137,51 @@ function raceCategoryLabel(race) {
 }
 
 function groupByDiscipline(results) {
-  const groups = new Map(); // "discipline||indoor||category" -> { label, baseDiscipline, races }
+  const groups = new Map(); // "discipline||indoor||category" -> { label, baseDiscipline, indoor, races }
   for (const race of results) {
     const category = raceCategoryLabel(race);
     const key = `${race.discipline}||${race.indoor}||${category}`;
     if (!groups.has(key)) {
+      // No "- dvorana" suffix here -- indoor groups get their own section
+      // below a divider (see renderGroupedTable) instead, matching how
+      // has.hr itself just says "dvorana" vs nothing rather than labeling
+      // every row.
       let label = race.discipline;
-      if (race.indoor) label += " - dvorana";
       if (category) label += ` - ${category}`;
-      groups.set(key, { label, baseDiscipline: race.discipline, races: [] });
+      groups.set(key, { label, baseDiscipline: race.discipline, indoor: race.indoor, races: [] });
     }
     groups.get(key).races.push(race);
   }
   return groups;
 }
 
-// Expands a discipline's races into one row per (race, rank_snapshot) pair
-// -- races with no snapshot history at all fall back to a single "current"
-// row (e.g. a real athletics.db race that's only ever been ranked once).
-function snapshotRows(races) {
-  const rows = [];
-  for (const race of races) {
-    const history = race.rank_history || [];
-    if (history.length === 0) {
-      rows.push({ ...race, snapshot_label: "current" });
-      continue;
-    }
-    for (const snapshot of history) {
-      const label = snapshot.scrape_week != null
-        ? `Week ${snapshot.scrape_week}`
-        : (snapshot.scrape_date ?? "current");
-      rows.push({ ...race, ...snapshot, snapshot_label: label });
-    }
-  }
-  return rows;
-}
-
 // Most rank columns are NULL for most athletes (e.g. world/europe ranks only
 // ever get filled in once an athlete's mark clears the WA presence gate --
 // see wa_ranking.py's module docstring). Rather than showing 14 mostly-empty
-// columns, this scans every summary + detail row this athlete/year actually
-// has and keeps only the rank fields where at least one row has a real value.
+// columns, this scans every race this athlete/year actually has and keeps
+// only the rank fields where at least one race has a real value.
 function activeRankFields(results) {
   const active = new Set();
   for (const race of results) {
     for (const [field] of RANK_FIELDS) {
       if (race[field] != null) active.add(field);
     }
-    for (const snapshot of race.rank_history || []) {
-      for (const [field] of RANK_FIELDS) {
-        if (snapshot[field] != null) active.add(field);
-      }
-    }
   }
   return RANK_FIELDS.filter(([field]) => active.has(field));
 }
 
-function renderGroupedTable(results, careerYearsByDiscipline) {
+function renderGroupedTable(results) {
   $("#buttons .dt-buttons").remove();
   const rankFields = activeRankFields(results);
 
-  // Disciplines the athlete has done the longest (most distinct career
-  // years, across ALL seasons -- not just this one) show first, so the
-  // athlete's main events surface before one-off/occasional ones. Ties
-  // (including disciplines missing from career data entirely) fall back to
-  // alphabetical order.
-  const groups = new Map(
-    [...groupByDiscipline(results).entries()].sort((a, b) => {
-      // Career-years lookup is by the plain (indoor/wind/category-agnostic)
-      // discipline name -- an indoor or wind-assisted group shares its base
-      // discipline's career depth, e.g. "100m - dvorana" sorts alongside
-      // "100m" rather than always falling back to 0/last.
-      const yearsA = careerYearsByDiscipline.get(a[1].baseDiscipline) ?? 0;
-      const yearsB = careerYearsByDiscipline.get(b[1].baseDiscipline) ?? 0;
-      if (yearsB !== yearsA) return yearsB - yearsA;
-      return a[1].label.localeCompare(b[1].label);
-    })
-  );
+  // Always has.hr's own event program order (see discipline-order.js),
+  // matching how Club records is sorted; ties (a discipline's wind-assisted
+  // or irregular-conditions variant alongside its normal one) fall back to
+  // the label.
+  const groupEntries = [...groupByDiscipline(results).entries()].sort((a, b) => {
+    const byDiscipline = disciplineCompare(a[1].baseDiscipline, b[1].baseDiscipline);
+    return byDiscipline !== 0 ? byDiscipline : a[1].label.localeCompare(b[1].label);
+  });
 
   const summaryColumns = [
     { field: "discipline", label: "Discipline" },
@@ -197,57 +193,95 @@ function renderGroupedTable(results, careerYearsByDiscipline) {
     ...rankFields.map(([field, label]) => ({ field, label })),
   ];
 
-  const detailColumns = [
-    { field: "snapshot_label", label: "Snapshot" },
-    { field: "mark", label: "Mark" },
-    { field: "date", label: "Date" },
-    { field: "city", label: "City" },
-    { field: "club", label: "Club" },
-    { field: "wa_points", label: "WA pts" },
-    ...rankFields.map(([field, label]) => ({ field, label })),
-  ];
-
   const theadCells = [`<th></th>`, ...summaryColumns.map(c => `<th class="text-center">${c.label}</th>`)].join("");
 
-  let bodyHtml = "";
-  let groupIndex = 0;
-  for (const [, group] of groups) {
-    const { label: discipline, races } = group;
-    const sb = bestRace(races);
-    const sortedRaces = [...races].sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-    const detailRows = snapshotRows(sortedRaces);
-
-    const summaryCells = summaryColumns.map(c => {
-      const value = c.field === "discipline" ? discipline : (sb[c.field] ?? "");
-      return `<td class="text-center">${value}</td>`;
-    }).join("");
-
-    const detailTheadCells = detailColumns.map(c => `<th class="text-center">${c.label}</th>`).join("");
-    const detailBodyRows = detailRows.map(row => {
-      const cells = detailColumns.map(c => `<td class="text-center">${row[c.field] ?? ""}</td>`).join("");
-      return `<tr>${cells}</tr>`;
-    }).join("");
-
-    const groupId = `group-${groupIndex}`;
-    bodyHtml += `
-      <tr class="group-toggle" data-target="${groupId}" style="cursor:pointer;">
-        <td class="text-center"><span class="chevron">&#9656;</span></td>
-        ${summaryCells}
-      </tr>
-      <tr id="${groupId}" class="d-none">
-        <td colspan="${summaryColumns.length + 1}" class="p-2">
-          <table class="table table-sm table-bordered border-dark mb-0">
-            <thead class="table-secondary"><tr>${detailTheadCells}</tr></thead>
-            <tbody>${detailBodyRows}</tbody>
-          </table>
-        </td>
-      </tr>
+  // One sub-section per race: a compact header with that race's own fixed
+  // facts (mark/date/city/club/WA pts), plus -- if any rank field is set for
+  // this particular race -- a single-row table of its last known ranking.
+  // No per-snapshot breakdown: rank_history exists in the API response but
+  // isn't used here at all, since the result and its latest ranking is the
+  // whole picture this view needs to show.
+  function raceDetailHtml(race) {
+    const metaParts = [
+      race.date && `Date: ${race.date}`,
+      race.city && `City: ${race.city}`,
+      race.club && `Club: ${race.club}`,
+      race.wa_points != null && `WA pts: ${race.wa_points}`,
+    ].filter(Boolean);
+    const subheader = `
+      <div class="race-subheader">
+        <span class="race-subheader-mark">${race.mark}</span>
+        <span class="race-subheader-meta">${metaParts.join(" &nbsp;&middot;&nbsp; ")}</span>
+      </div>
     `;
-    groupIndex++;
+
+    const activeFields = rankFields.filter(([field]) => race[field] != null);
+    if (!activeFields.length) {
+      return subheader;
+    }
+
+    const detailTheadCells = activeFields.map(([, label]) => `<th class="text-center">${label}</th>`).join("");
+    const detailBodyCells = activeFields.map(([field]) => `<td class="text-center">${race[field]}</td>`).join("");
+
+    return `
+      ${subheader}
+      <table class="table table-sm app-table-nested mb-2">
+        <thead class="table-secondary"><tr>${detailTheadCells}</tr></thead>
+        <tbody><tr>${detailBodyCells}</tr></tbody>
+      </table>
+    `;
   }
 
+  // Builds the toggle+detail row pair for each group in `entries`. Stripe
+  // parity is an explicit per-row class computed here (not a CSS nth-child
+  // rule) since each group renders 2 <tr>s (a visible toggle row + a hidden
+  // detail row) -- a plain position-based CSS rule would land on the hidden
+  // one and never visibly alternate (see theme.css's .stripe-alt).
+  function groupRowsHtml(entries) {
+    let html = "";
+    let i = 0;
+    for (const [, group] of entries) {
+      const { label: discipline, races } = group;
+      const sb = bestRace(races);
+      const sortedRaces = [...races].sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+
+      const summaryCells = summaryColumns.map(c => {
+        const value = c.field === "discipline" ? discipline : (sb[c.field] ?? "");
+        return `<td class="text-center">${value}</td>`;
+      }).join("");
+
+      const groupId = `group-${i}`;
+      const stripeClass = i % 2 === 1 ? " stripe-alt" : "";
+      html += `
+        <tr class="group-toggle${stripeClass}" data-target="${groupId}" style="cursor:pointer;">
+          <td class="text-center"><span class="chevron">&#9656;</span></td>
+          ${summaryCells}
+        </tr>
+        <tr id="${groupId}" class="d-none${stripeClass}">
+          <td colspan="${summaryColumns.length + 1}" class="p-2">
+            ${sortedRaces.map(race => raceDetailHtml(race)).join("")}
+          </td>
+        </tr>
+      `;
+      i++;
+    }
+    return html;
+  }
+
+  // Outdoor and indoor ("Dvorana") are two tabs over the same table rather
+  // than one long table, matching has.hr's own "dvorana vs nothing" split
+  // without a per-row suffix. The Dvorana tab only shows up at all once
+  // there's something to show in it; if the previously-active tab has
+  // nothing for this athlete/year (e.g. switching years while Dvorana was
+  // selected), fall back to Outdoor.
+  const outdoorEntries = groupEntries.filter(([, g]) => !g.indoor);
+  const indoorEntries = groupEntries.filter(([, g]) => g.indoor);
+  $("#tabDvoranaItem").toggle(indoorEntries.length > 0);
+  if (activeSurface === "indoor" && indoorEntries.length === 0) setActiveSurfaceSilently("outdoor");
+  const bodyHtml = groupRowsHtml(activeSurface === "indoor" ? indoorEntries : outdoorEntries);
+
   $("#DataTableDiv").html(`
-    <table class="table table-bordered border-dark table-primary">
+    <table class="table app-table table-hover align-middle grouped">
       <thead><tr>${theadCells}</tr></thead>
       <tbody>${bodyHtml}</tbody>
     </table>
@@ -258,26 +292,6 @@ function renderGroupedTable(results, careerYearsByDiscipline) {
     $row.toggleClass("d-none");
     $(this).find(".chevron").html($row.hasClass("d-none") ? "&#9656;" : "&#9662;");
   });
-}
-
-// Cached per athlete (not per year -- career depth doesn't change when you
-// just switch the year dropdown) so switching years for the same athlete
-// doesn't re-fetch their whole career every time.
-let careerYearsCache = null; // { athleteId, counts: Map<discipline, yearCount> }
-
-async function getCareerYearsByDiscipline(id) {
-  if (careerYearsCache && careerYearsCache.athleteId === id) return careerYearsCache.counts;
-  const res = await fetch(`${API_BASE_URL}/athletes/${id}/career`);
-  const data = await res.json();
-  const yearsByDiscipline = new Map();
-  for (const r of data.results) {
-    if (r.mark_value == null) continue;
-    if (!yearsByDiscipline.has(r.discipline)) yearsByDiscipline.set(r.discipline, new Set());
-    yearsByDiscipline.get(r.discipline).add(r.year);
-  }
-  const counts = new Map([...yearsByDiscipline].map(([d, years]) => [d, years.size]));
-  careerYearsCache = { athleteId: id, counts };
-  return counts;
 }
 
 async function loadSeasons() {
@@ -291,16 +305,22 @@ async function loadYear() {
   if (!athleteId || !year) return;
   $("#spinner").show();
   try {
-    const [res, careerYears] = await Promise.all([
-      fetch(`${API_BASE_URL}/athletes/${athleteId}/${year}`),
-      getCareerYearsByDiscipline(athleteId),
-    ]);
+    const res = await fetch(`${API_BASE_URL}/athletes/${athleteId}/${year}`);
     const data = await res.json();
-    renderGroupedTable(data.results, careerYears);
+    lastResults = data.results;
+    renderGroupedTable(lastResults);
   } finally {
     $("#spinner").hide();
   }
 }
+
+function setActiveSurface(surface) {
+  if (surface === activeSurface) return;
+  setActiveSurfaceSilently(surface);
+  if (lastResults) renderGroupedTable(lastResults);
+}
+document.getElementById("tabOutdoorBtn").addEventListener("click", () => setActiveSurface("outdoor"));
+document.getElementById("tabDvoranaBtn").addEventListener("click", () => setActiveSurface("indoor"));
 
 document.getElementById("getDataButton").addEventListener("click", loadYear);
 

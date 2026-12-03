@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Club statistics — Athletics DB</title>
 <link href="../css/bootstrap.min.css" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="../css/theme.css" rel="stylesheet">
 <script src="../js/jquery-3.6.1.min.js"></script>
 <script src="../js/datatables.min.js"></script>
 <script src="../js/config.js"></script>
@@ -15,6 +19,10 @@
 <div id="navbar"></div>
 
 <div class="p-3 m-0 border-0">
+  <div class="page-header">
+    <h4 class="mb-1">Club statistics</h4>
+    <p class="text-muted mb-0">A scored individual ranking for a club's season.</p>
+  </div>
   <div class="row mb-3">
     <div class="input-group mb-1 autocomplete">
       <span class="input-group-text">Club:</span>
@@ -38,8 +46,6 @@
       </div>
     </div>
   </div>
-
-  <div id="statTiles" class="row row-cols-2 row-cols-md-4 g-3 mb-4 text-center"></div>
 
   <h4>Individual ranking</h4>
   <p class="text-muted">Each athlete's best WA-scored individual result per discipline this season.</p>
@@ -77,23 +83,6 @@ async function loadSeasons() {
     seasons.map(y => `<option value="${y}">${y}</option>`).join("");
 }
 
-function renderTiles(stats) {
-  const tiles = [
-    ["Athletes", stats.athletes],
-    ["Races entered", stats.races_entered],
-    ["Avg WA points", stats.wa_points_avg ? stats.wa_points_avg.toFixed(0) : "-"],
-  ];
-  document.getElementById("statTiles").innerHTML = tiles.map(([label, value]) => `
-    <div class="col">
-      <div class="card h-100">
-        <div class="card-body">
-          <div class="fs-3">${value}</div>
-          <div class="text-muted">${label}</div>
-        </div>
-      </div>
-    </div>`).join("");
-}
-
 async function loadStatistics() {
   const year = document.getElementById("yearSelect").value;
   if (!clubCode || !year) return;
@@ -101,8 +90,10 @@ async function loadStatistics() {
   try {
     const res = await fetch(`${API_BASE_URL}/clubs/${clubCode}/statistics?year=${year}`);
     const data = await res.json();
-    renderTiles(data);
-    renderDataTable(data.ranking, COLUMNS);
+    // Locked to WA-points rank order -- it's already sorted that way by the
+    // API (see _individual_best_scores), and letting a click on, say, the
+    // "Athlete" column re-sort it alphabetically would break that ranking.
+    renderDataTable(data.ranking, COLUMNS, { ordering: false });
   } finally {
     $("#spinner").hide();
   }

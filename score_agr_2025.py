@@ -6,7 +6,10 @@ the World Athletics Scoring Tables, keeping each athlete's best-scoring mark per
     R.B.  Disciplina  Atletičar/ka  Rezultat  Datum  Grad  Bodovi
 
 Scope notes (see conversation for the reasoning):
-- Individual events only -- relays are not included.
+- Individual events only -- relays are not included. (resolve_column() below is reused by
+  build_db.py for every row including relays, and does score the three relay events WA
+  publishes a table for -- 4x100m/4x200m/4x400m; this file's own main() report is still
+  individual-only.)
 - Only events run/thrown/jumped at standard senior specs are scored, since the official WA
   tables only cover the ~80 open events per sex. Age-group variants with different hurdle
   heights or implement weights (noted in the source data as e.g. "(h=0,840m)" or
@@ -131,12 +134,57 @@ CROATIAN_CITIES = {'Zagreb', 'Split', 'Osijek', 'Rijeka', 'Karlovac', 'Varaždin
                     'Zaprešić', 'Čakovec', 'Pula', 'Šibenik', 'Slavonski Brod'}
 
 
+# The only relay events WA publishes a scoring table for -- (WA column name,
+# has a separate indoor "sh" table). Relay raw discipline names don't use
+# has.hr's usual bilingual "Croatian / English" format (e.g. "4 x 100 m" has
+# no "/" at all, and spacing around the "x" drifts -- "4x100m", "4 x 100",
+# "4 x 100 m" all appear), so they can't be plain EVENT_MAP string keys like
+# every other event; _relay_column below collapses that spacing first instead.
+RELAY_COLUMN_MAP = {
+    '4x100m': ('4x100m', False),
+    '4x200m': ('4x200m', True),
+    '4x400m': ('4x400m', True),
+}
+
+# WA only publishes a mixed-gender scoring table for 4x400m (wa_scoring.
+# RELAYS_COLS' '4x400mix'/'4x400mix sh') -- there is NO 4x100mix or 4x200mix
+# table, since those distances aren't run as mixed relays at WA level. A
+# mixed 4x100m/4x200m has.hr result must score as None (unscoreable), never
+# fall back to the men's/women's single-gender column for that distance.
+MIXED_RELAY_COLUMN_MAP = {
+    '4x400m': ('4x400mix', True),
+}
+
+
+def _relay_column(discipline_name, indoor, gender):
+    """Collapses has.hr's inconsistent relay spacing ("4 x 100 m" / "4x100m" /
+    "4 x 100") down to the "4x100m"-style key RELAY_COLUMN_MAP uses, then
+    returns the WA column for it, or None for a medley/pursuit relay (4x60m,
+    4x300m, 4x800m, "100-200-300-400m", ...) -- those aren't run at Croatian
+    club level and have no official WA scoring table at all. `gender == 'X'`
+    (has.hr's "Mixed" header) routes through MIXED_RELAY_COLUMN_MAP instead,
+    which only has an entry for 4x400m -- see its comment above."""
+    collapsed = re.sub(r'\s*x\s*', 'x', discipline_name.strip(), flags=re.IGNORECASE)
+    collapsed = re.sub(r'(\d)\s+m\b', r'\1m', collapsed)
+    column_map = MIXED_RELAY_COLUMN_MAP if gender == 'X' else RELAY_COLUMN_MAP
+    mapping = column_map.get(collapsed)
+    if mapping is None:
+        return None
+    column, has_indoor_variant = mapping
+    return column + ' sh' if indoor and has_indoor_variant else column
+
+
 def resolve_column(discipline_name, gender, age_group_code, indoor):
     """Given one has.hr result row's details, returns the column name to look
     up in WA's scoring tables (see wa_scoring.Scorer), or None if this event
     has no official WA points table entry at all (e.g. an age-adjusted hurdle
     height with no senior equivalent). This is the function build_db.py still
     imports and calls for every row it loads."""
+    # Relay names (e.g. "4 x 100 m") only ever start with "<digits> x <digits>"
+    # -- checked before the EVENT_MAP lookup below since that lookup expects
+    # individual events' stable bilingual raw strings, not this.
+    if re.match(r'^\d+\s*x\s*\d+', discipline_name, re.IGNORECASE):
+        return _relay_column(discipline_name, indoor, gender)
     # Pentathlon is a special case: WA only publishes a combined-events scoring
     # table for certain age groups/genders, so it can't just be a plain
     # EVENT_MAP lookup like everything else.

@@ -8,8 +8,8 @@ The PDF is a literal lookup table (not a formula): each section page has a heade
 alternating points-first/points-last layout are section-specific and hardcoded below from a
 manual read of the book's table of contents / page samples.
 
-Only the sections actually needed to score standard (senior-spec) individual events are parsed;
-relay sections and the table of contents/intro pages are skipped.
+Only the sections actually needed to score standard (senior-spec) individual events plus
+relays are parsed; the table of contents/intro pages are skipped.
 """
 
 # json: read/write Python dicts/lists as text in the JSON format (used here as an
@@ -51,6 +51,13 @@ RW_ROAD_I_COLS = ['3km W', '5km W', '10km W', '15km W', '20km W']
 RW_ROAD_II_COLS = ['HMW', '30km W', '35km W', 'MarW', '50km W']
 RW_TRACK_I_COLS = ['3000mW', '5000mW', '10,000mW', '15,000mW']
 RW_TRACK_II_COLS = ['20,000mW', '30,000mW', '35,000mW', '50,000mW']
+# Confirmed by reading the actual RELAYS section pages (book pages 99/518) --
+# same alternating "Points <cols>" / "<cols> Points" layout as every other
+# section, just with a "mix" (mixed-gender) pair neither EVENT_MAP nor
+# score_agr_2025.resolve_column currently maps to anything (Croatian club
+# meets don't run mixed relays), so those two columns get parsed and cached
+# but are simply never looked up.
+RELAYS_COLS = ['4x100m', '4x200m', '4x200m sh', '4x400m', '4x400m sh', '4x400mix', '4x400mix sh']
 
 # SECTIONS is a list of tuples describing every section of the PDF, in the order
 # they appear in the book. Each tuple is (section name, gender code or None,
@@ -60,7 +67,7 @@ SECTIONS = [
     ('SPRINTS_I', 'M', 8, SPRINTS_I_COLS),
     ('SPRINTS_II', 'M', 38, SPRINTS_II_COLS),
     ('HURDLES', 'M', 68, ['50mH', '55mH', '60mH', '110mH', '300mH', '400mH']),
-    ('RELAYS', 'M', 98, None),  # skipped, not scored
+    ('RELAYS', 'M', 98, RELAYS_COLS),
     ('MD_I', 'M', 128, MD_I_COLS),
     ('MD_II', 'M', 158, MD_II_COLS),
     ('LONG_DIST', 'M', 188, LONG_DIST_COLS),
@@ -74,7 +81,7 @@ SECTIONS = [
     ('SPRINTS_I', 'F', 427, SPRINTS_I_COLS),
     ('SPRINTS_II', 'F', 457, SPRINTS_II_COLS),
     ('HURDLES', 'F', 487, ['50mH', '55mH', '60mH', '100mH', '300mH', '400mH']),
-    ('RELAYS', 'F', 517, None),
+    ('RELAYS', 'F', 517, RELAYS_COLS),
     ('MD_I', 'F', 547, MD_I_COLS),
     ('MD_II', 'F', 577, MD_II_COLS),
     ('LONG_DIST', 'F', 607, LONG_DIST_COLS),
@@ -238,7 +245,7 @@ def build_tables():
     # directly into four named variables via "tuple unpacking".
     for i, (name, gender, printed_start, columns) in enumerate(SECTIONS):
         if columns is None:
-            continue  # a deliberately-skipped section (relays, or the END sentinel)
+            continue  # the END sentinel -- not a real section, nothing to parse
         # The PDF's own page numbers (as printed on the page) are 1-indexed,
         # but pypdf's `reader.pages` list is 0-indexed like any Python list,
         # so subtract 1 to convert between the two.

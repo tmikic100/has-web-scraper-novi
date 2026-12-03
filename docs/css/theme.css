@@ -1,0 +1,285 @@
+/* Shared visual theme layered on top of Bootstrap's defaults. Loaded after
+   bootstrap.min.css on every page, so these rules win on equal specificity.
+   Bootstrap 5's utility classes (bg-primary, text-primary, border-primary)
+   read the --bs-primary/--bs-primary-rgb root variables, so redefining those
+   recolors them site-wide; its component classes (.btn-*, .form-control,
+   .navbar) bake their own hex values into component-scoped variables instead,
+   so those need explicit overrides below. --brand matches the blue already
+   used for the athlete progression chart (see athleteCareer.html), so chart
+   and UI read as one palette. */
+
+:root {
+  --brand: #2563eb;
+  --brand-dark: #1d4ed8;
+  --brand-light: #eff6ff;
+  --brand-50: #dbeafe;
+  --ink: #0f172a;
+  --ink-muted: #64748b;
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --radius: 0.75rem;
+  --radius-sm: 0.5rem;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, .04);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, .08);
+
+  --bs-primary: var(--brand);
+  --bs-primary-rgb: 37, 99, 235;
+  --bs-link-color: var(--brand);
+  --bs-link-hover-color: var(--brand-dark);
+  --bs-body-font-family: 'Inter', var(--bs-font-sans-serif);
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+}
+
+h1, h2, h3, h4, h5, h6 {
+  color: var(--ink);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+h1 { font-weight: 700; }
+
+.text-muted {
+  color: var(--ink-muted) !important;
+}
+
+::selection {
+  background: var(--brand-50);
+}
+
+/* Navbar */
+
+.navbar.site-navbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  --bs-navbar-brand-color: var(--ink);
+  --bs-navbar-brand-hover-color: var(--ink);
+  --bs-navbar-color: var(--ink-muted);
+  --bs-navbar-hover-color: var(--brand);
+  --bs-navbar-active-color: var(--brand);
+}
+
+.navbar.site-navbar .navbar-brand {
+  font-weight: 700;
+}
+
+.navbar.site-navbar .nav-link {
+  font-weight: 500;
+}
+
+.dropdown-menu {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  padding: .4rem;
+}
+
+.dropdown-item {
+  border-radius: var(--radius-sm);
+  padding: .5rem .75rem;
+}
+
+.dropdown-item:hover,
+.dropdown-item.active,
+.dropdown-item:active {
+  background-color: var(--brand-light) !important;
+  color: var(--brand-dark) !important;
+}
+
+/* Cards */
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+.feature-card {
+  transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+}
+
+.feature-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--brand);
+}
+
+/* Outdoor/Dvorana surface tabs (athleteCareer.html, athleteSingleYear.html) */
+
+.nav-tabs {
+  --bs-nav-tabs-border-color: var(--border);
+  --bs-nav-tabs-link-active-color: var(--brand-dark);
+  --bs-nav-tabs-link-active-border-color: var(--border) var(--border) #fff;
+}
+
+.nav-tabs .nav-link {
+  color: var(--ink-muted);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.nav-tabs .nav-link:hover {
+  color: var(--brand);
+}
+
+.nav-tabs .nav-link.active {
+  font-weight: 600;
+}
+
+/* Buttons */
+
+.btn {
+  border-radius: var(--radius-sm);
+}
+
+.btn-primary {
+  --bs-btn-bg: var(--brand);
+  --bs-btn-border-color: var(--brand);
+  --bs-btn-hover-bg: var(--brand-dark);
+  --bs-btn-hover-border-color: var(--brand-dark);
+  --bs-btn-active-bg: var(--brand-dark);
+  --bs-btn-active-border-color: var(--brand-dark);
+  --bs-btn-focus-shadow-rgb: 37, 99, 235;
+}
+
+.btn-outline-primary {
+  --bs-btn-color: var(--brand);
+  --bs-btn-border-color: var(--brand);
+  --bs-btn-hover-bg: var(--brand);
+  --bs-btn-hover-border-color: var(--brand);
+  --bs-btn-active-bg: var(--brand-dark);
+  --bs-btn-active-border-color: var(--brand-dark);
+  --bs-btn-disabled-color: var(--brand);
+  --bs-btn-disabled-border-color: var(--brand);
+  --bs-btn-focus-shadow-rgb: 37, 99, 235;
+}
+
+/* Inputs */
+
+.form-control, .form-select {
+  border-color: var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.form-control:focus, .form-select:focus {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 .25rem rgba(37, 99, 235, .2);
+}
+
+.input-group-text {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.list-group-item-action:hover {
+  background-color: var(--brand-light) !important;
+  color: var(--brand-dark) !important;
+}
+
+/* Data tables -- .app-table is the shared look for every results table on
+   the site, whether it's the DataTables-wired one from render-table.js or
+   one of the hand-built tables in athleteSingleYear.html's grouped view. */
+
+.app-table {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.app-table thead th {
+  background: var(--brand);
+  color: #fff;
+  font-weight: 600;
+  font-size: .75rem;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  border: none;
+  padding: .65rem .9rem;
+}
+
+.app-table tbody td {
+  padding: .55rem .9rem;
+  border-color: var(--border);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-table tbody tr:nth-child(even) {
+  background-color: var(--brand-light);
+}
+
+.app-table.table-hover tbody tr:hover {
+  background-color: var(--brand-50);
+}
+
+/* athleteSingleYear.html's grouped table renders two <tr> per group (a
+   visible toggle row + a hidden detail row) -- a plain nth-child(even)
+   stripe would always land on the hidden row and never visibly alternate.
+   Its rows carry an explicit .stripe-alt class instead (computed in JS,
+   where the real group index is known), so the generic position-based
+   stripe above is turned off for this table and .stripe-alt takes over. */
+.app-table.grouped tbody tr:nth-child(even) {
+  background-color: transparent;
+}
+
+.app-table tbody tr.stripe-alt {
+  background-color: var(--brand-light);
+}
+
+/* Nested detail table inside a collapsed group row -- kept visually
+   secondary (muted gray header, no radius) so it doesn't compete with the
+   outer table it's embedded in. */
+
+.app-table-nested {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.app-table-nested th, .app-table-nested td {
+  border-color: var(--border);
+  font-variant-numeric: tabular-nums;
+}
+
+/* athleteSingleYear.html's per-race header above its ranking-over-time
+   table -- the race's own fixed facts (mark/date/city/club/WA pts), shown
+   once instead of repeated on every snapshot row below it. A filled bar
+   with the mark as its own prominent block, not small corner text, so it
+   reads as a label for the table underneath rather than a caption easy to
+   miss. */
+.race-subheader {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
+  background: var(--brand-light);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: .5rem .75rem;
+  margin-bottom: .4rem;
+}
+
+.race-subheader-mark {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--brand-dark);
+}
+
+.race-subheader-meta {
+  font-size: .85rem;
+  color: var(--ink-muted);
+}
+
+.app-table-nested tbody tr:nth-child(even) {
+  background-color: var(--brand-light);
+}
+
+.page-header {
+  margin-bottom: 1.25rem;
+}

@@ -5,17 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Athlete career — Athletics DB</title>
 <link href="../css/bootstrap.min.css" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="../css/theme.css" rel="stylesheet">
 <script src="../js/jquery-3.6.1.min.js"></script>
 <script src="../js/datatables.min.js"></script>
 <script src="../js/config.js"></script>
 <script src="../js/render-table.js"></script>
 <script src="../js/data-cache.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 </head>
 <body>
 <div id="navbar"></div>
 
 <div class="p-3 m-0 border-0">
+  <div class="page-header">
+    <h4 class="mb-1">Athlete career</h4>
+    <p class="text-muted mb-0">Full result history for one athlete.</p>
+  </div>
   <div class="row mb-3">
     <div class="input-group mb-1 autocomplete">
       <span class="input-group-text">Athlete name:</span>
@@ -37,15 +44,23 @@
   </div>
 
   <div id="resultArea" style="display:none;">
-    <div class="row mb-3">
+    <div class="row mt-3 mb-2">
       <div class="col-auto">
-        <label class="form-label">Discipline
-          <select id="disciplineSelect" class="form-select"></select>
-        </label>
+        <div class="btn-group" role="group" aria-label="Discipline row order">
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="sortPracticedBtn">Most practiced</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary active" id="sortDisciplineBtn">Discipline order</button>
+        </div>
       </div>
     </div>
-    <canvas id="progressionChart" height="90"></canvas>
-    <div class="row mt-3">
+    <ul class="nav nav-tabs" id="surfaceTabs">
+      <li class="nav-item">
+        <button type="button" class="nav-link active" id="tabOutdoorBtn">Outdoor</button>
+      </li>
+      <li class="nav-item" id="tabDvoranaItem" style="display:none;">
+        <button type="button" class="nav-link" id="tabDvoranaBtn">Dvorana</button>
+      </li>
+    </ul>
+    <div class="row mt-2">
       <div class="col">
         <div id="DataTableDiv" class="table-responsive-sm"></div>
       </div>
@@ -55,6 +70,7 @@
 
 <script type="module">
 import { setupSearch } from "../js/search-input.js";
+import { disciplineCompare } from "../js/discipline-order.js";
 
 $(function () {
   $("#navbar").load("../templates/navbar.html", function () {
@@ -64,7 +80,17 @@ $(function () {
 
 let athleteId = null;
 let athleteResults = [];
-let chart = null;
+let sortMode = "discipline"; // "discipline" (has.hr program order, default) or "practiced" (most years first)
+let activeSurface = "outdoor"; // "outdoor" or "indoor" -- which tab is showing
+
+// Switches tabs without triggering a re-render -- used by renderProgressionTable
+// itself to fall back to Outdoor when Dvorana has nothing to show, where
+// re-rendering again would recurse.
+function setActiveSurfaceSilently(surface) {
+  activeSurface = surface;
+  document.getElementById("tabOutdoorBtn").classList.toggle("active", surface === "outdoor");
+  document.getElementById("tabDvoranaBtn").classList.toggle("active", surface === "indoor");
+}
 
 async function loadCareer() {
   if (!athleteId) return;
@@ -75,14 +101,22 @@ async function loadCareer() {
     athleteResults = data.results;
     $("#resultArea").show();
     renderProgressionTable(athleteResults);
-    populateDisciplines();
   } finally {
     $("#spinner").hide();
   }
 }
 
-function disciplineLabel(discipline, indoor) {
-  return indoor ? `${discipline} (dvorana)` : discipline;
+// has.hr itself never distinguishes "short track"/indoor-specific variants
+// the way WA's own column naming does -- just "dvorana" (indoor hall) vs
+// nothing (outdoor) -- so the table mirrors that: two plain sections (no
+// per-row suffix) with a divider between them, rather than suffixing every
+// indoor row's discipline name.
+function sortedDisciplineRows(disciplines) {
+  return [...disciplines.values()].sort((a, b) => {
+    if (sortMode === "discipline") return disciplineCompare(a.rawName, b.rawName);
+    if (b.byYear.size !== a.byYear.size) return b.byYear.size - a.byYear.size;
+    return a.label.localeCompare(b.label);
+  });
 }
 
 // One row per discipline, one column per year -- cell is that year's best
@@ -98,19 +132,23 @@ function renderProgressionTable(results) {
   // etc. -- see parse_tables.CONDITION_FLAG_PHRASES). A wind-assisted mark
   // is very often the fastest one on record for a discipline/year, so
   // without this filter it would win the season-best/PB comparison below
-  // and get shown as if it were a real, ranking-eligible result. This page
-  // only ever shows indoor ("dvorana") vs outdoor as separate rows -- unlike
-  // athleteSingleYear.html, invalid marks aren't broken out into their own
-  // row here, they're just excluded from ever being picked as a best mark.
+  // and get shown as if it were a real, ranking-eligible result. Outdoor and
+  // indoor get their own section below (see buildSectionRows), so a
+  // discipline run both ways still ends up as two distinct rows here --
+  // unlike athleteSingleYear.html, invalid marks aren't broken out into
+  // their own row here, they're just excluded from ever being picked as a
+  // best mark.
   const individual = results.filter(r => r.mark_value != null && !r.exclude_from_ranking);
   const years = [...new Set(individual.map(r => r.year))].sort((a, b) => a - b);
 
-  const disciplines = new Map(); // "name||indoor" -> { label, higherIsBetter, byYear }
+  const disciplines = new Map(); // "name||indoor" -> { label, rawName, indoor, higherIsBetter, byYear }
   for (const r of individual) {
     const key = `${r.discipline}||${r.indoor}`;
     if (!disciplines.has(key)) {
       disciplines.set(key, {
-        label: disciplineLabel(r.discipline, r.indoor),
+        label: r.discipline,
+        rawName: r.discipline,
+        indoor: r.indoor,
         higherIsBetter: !!r.higher_is_better,
         byYear: new Map(),
       });
@@ -122,12 +160,12 @@ function renderProgressionTable(results) {
     if (better) d.byYear.set(r.year, r);
   }
 
-  // Disciplines with the most years of data show first (the athlete's main
-  // events ahead of one-off/occasional ones); ties fall back to alphabetical.
-  const rows = [...disciplines.values()].sort((a, b) => {
-    if (b.byYear.size !== a.byYear.size) return b.byYear.size - a.byYear.size;
-    return a.label.localeCompare(b.label);
-  });
+  // Default: has.hr's own event program order (see discipline-order.js),
+  // matching how Club records is sorted. The "Most practiced" toggle instead
+  // puts the disciplines with the most years of data first (the athlete's
+  // main events ahead of one-off/occasional ones), ties falling back to
+  // alphabetical.
+  const rows = sortedDisciplineRows(disciplines);
   for (const d of rows) {
     d.pb = [...d.byYear.values()].reduce((best, r) => {
       if (!best) return r;
@@ -164,7 +202,8 @@ function renderProgressionTable(results) {
 
   const thead = ["Discipline", ...years, "PB", "PB Year", "WA pts", ...RANK_COLUMNS.map(c => c[1])]
     .map(h => `<th class="text-center">${h}</th>`).join("");
-  const tbody = rows.map(d => {
+
+  function rowHtml(d) {
     const yearCells = years.map(y => {
       const r = d.byYear.get(y);
       return `<td class="text-center">${r ? r.mark : "-"}</td>`;
@@ -181,136 +220,50 @@ function renderProgressionTable(results) {
       <td class="text-center">${pb && pb.wa_points != null ? pb.wa_points : "-"}</td>
       ${rankCells}
     </tr>`;
-  }).join("");
+  }
+
+  // Outdoor and indoor ("Dvorana") are two tabs over the same table rather
+  // than one long table, matching has.hr's own "dvorana vs nothing" split
+  // without a per-row suffix. The Dvorana tab only shows up at all once
+  // there's something to show in it; if the previously-active tab has
+  // nothing for this athlete (e.g. switching to one with no indoor results
+  // while Dvorana was selected), fall back to Outdoor.
+  const outdoorRows = rows.filter(d => !d.indoor);
+  const indoorRows = rows.filter(d => d.indoor);
+  $("#tabDvoranaItem").toggle(indoorRows.length > 0);
+  if (activeSurface === "indoor" && indoorRows.length === 0) setActiveSurfaceSilently("outdoor");
+  const tbody = (activeSurface === "indoor" ? indoorRows : outdoorRows).map(rowHtml).join("");
 
   $("#DataTableDiv").empty();
   $(".buttons-excel").remove();
   $("#DataTableDiv").append(
-    `<table id="DataTable" class="table table-bordered table-striped border-dark table-primary">
+    `<table id="DataTable" class="table app-table table-hover align-middle">
        <thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
      </table>`
   );
-  // order=[] keeps the "most years first" row order we just built instead
-  // of DataTables silently re-sorting column 0 (Discipline) alphabetically
-  // on load -- see render-table.js's initDataTable.
+  // order=[] keeps the row order we just built instead of DataTables
+  // silently re-sorting column 0 (Discipline) alphabetically on load.
   initDataTable([]);
 }
 
-// Plain discipline-name -> distinct-year count (indoor/outdoor merged,
-// unlike renderProgressionTable's per-discipline rows -- this feeds the
-// chart's discipline dropdown, and renderChart itself filters by discipline
-// name only, so counting years the same way keeps the two consistent).
-function disciplineYearCounts(results) {
-  const yearsByDiscipline = new Map();
-  for (const r of results) {
-    if (r.mark_value == null || r.exclude_from_ranking) continue;
-    if (!yearsByDiscipline.has(r.discipline)) yearsByDiscipline.set(r.discipline, new Set());
-    yearsByDiscipline.get(r.discipline).add(r.year);
-  }
-  return new Map([...yearsByDiscipline].map(([d, years]) => [d, years.size]));
+function setSortMode(mode) {
+  if (mode === sortMode) return;
+  sortMode = mode;
+  document.getElementById("sortPracticedBtn").classList.toggle("active", mode === "practiced");
+  document.getElementById("sortDisciplineBtn").classList.toggle("active", mode === "discipline");
+  if (athleteResults.length) renderProgressionTable(athleteResults);
 }
+document.getElementById("sortPracticedBtn").addEventListener("click", () => setSortMode("practiced"));
+document.getElementById("sortDisciplineBtn").addEventListener("click", () => setSortMode("discipline"));
 
-function populateDisciplines() {
-  const yearCounts = disciplineYearCounts(athleteResults);
-  // Same "most years first" ordering as the table below -- this dropdown is
-  // the first thing next to the chart, so it needs to match, and defaulting
-  // the chart to disciplines[0] now means it opens on the athlete's most
-  // established event instead of whatever sorts first alphabetically.
-  const disciplines = [...new Set(athleteResults.map(r => r.discipline))].sort((a, b) => {
-    const yearsA = yearCounts.get(a) ?? 0;
-    const yearsB = yearCounts.get(b) ?? 0;
-    if (yearsB !== yearsA) return yearsB - yearsA;
-    return a.localeCompare(b);
-  });
-  const select = document.getElementById("disciplineSelect");
-  select.innerHTML = disciplines.map(d => `<option value="${d}">${d}</option>`).join("");
-  if (disciplines.length) renderChart(disciplines[0]);
+function setActiveSurface(surface) {
+  if (surface === activeSurface) return;
+  setActiveSurfaceSilently(surface);
+  if (athleteResults.length) renderProgressionTable(athleteResults);
 }
+document.getElementById("tabOutdoorBtn").addEventListener("click", () => setActiveSurface("outdoor"));
+document.getElementById("tabDvoranaBtn").addEventListener("click", () => setActiveSurface("indoor"));
 
-// Formats a raw mark_value (seconds) as has.hr-style time text -- "M:SS,ss"
-// once a mark passes 60 seconds (800m and up naturally clear that even at a
-// jog), escalating to "H:MM:SS,ss" past an hour so road-running distances
-// (10km, half marathon, marathon) format correctly too -- e.g. 125.3 ->
-// "2:05,30", 9000 -> "2:30:00,00". Sprints/hurdles stay plain seconds,
-// matching how has.hr's own tables only switch to time formatting once a
-// mark passes a minute (see parse_tables.normalize_mark).
-function formatMarkValue(value) {
-  if (value < 60) return value.toFixed(2).replace(".", ",");
-  const totalMinutes = Math.floor(value / 60);
-  const seconds = (value - totalMinutes * 60).toFixed(2).padStart(5, "0").replace(".", ",");
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours > 0) return `${hours}:${String(minutes).padStart(2, "0")}:${seconds}`;
-  return `${minutes}:${seconds}`;
-}
-
-function renderChart(discipline) {
-  // Same exclude_from_ranking filter as renderProgressionTable -- a
-  // wind-assisted/irregular-conditions mark shouldn't be plotted as if it
-  // were a real result, and definitely shouldn't win the PB highlight below.
-  const points = athleteResults
-    .filter(r => r.discipline === discipline && r.mark_value != null && !r.exclude_from_ranking)
-    .sort((a, b) => (a.date ?? "").localeCompare(b.date ?? ""));
-
-  // Field events (throws/jumps) already put the biggest -- best -- number at
-  // the top of a normal ascending axis. Track events are the opposite (a
-  // SMALLER time is better), so the axis needs reversing for those, to keep
-  // "up the chart" meaning "improving" regardless of event type.
-  const higherIsBetter = !!(points[0] && points[0].higher_is_better);
-
-  // Find the PB point (the single best mark in this discipline's whole
-  // progression, not just this year -- points already spans every year) so
-  // it can be drawn as a distinct highlighted dot instead of blending into
-  // the rest of the line.
-  const pbIndex = points.reduce((bestIdx, p, i, arr) => {
-    if (bestIdx === -1) return i;
-    const better = higherIsBetter ? p.mark_value > arr[bestIdx].mark_value : p.mark_value < arr[bestIdx].mark_value;
-    return better ? i : bestIdx;
-  }, -1);
-  const pointColors = points.map((_, i) => (i === pbIndex ? "#dc2626" : "#2563eb"));
-  const pointRadii = points.map((_, i) => (i === pbIndex ? 7 : 3));
-
-  const ctx = document.getElementById("progressionChart");
-  if (chart) chart.destroy();
-  chart = new Chart(ctx, {
-    type: "line",
-    data: {
-      labels: points.map(p => p.date),
-      datasets: [{
-        label: discipline,
-        data: points.map(p => p.mark_value),
-        borderColor: "#2563eb",
-        tension: 0.2,
-        pointBackgroundColor: pointColors,
-        pointBorderColor: pointColors,
-        pointRadius: pointRadii,
-        pointHoverRadius: pointRadii.map(r => r + 2),
-      }],
-    },
-    options: {
-      responsive: true,
-      scales: {
-        y: {
-          title: { display: true, text: "mark value" },
-          reverse: !higherIsBetter,
-          ticks: { callback: (value) => (higherIsBetter ? value : formatMarkValue(value)) },
-        },
-      },
-      plugins: {
-        tooltip: {
-          callbacks: {
-            label: (ctx) => {
-              const formatted = higherIsBetter ? ctx.parsed.y : formatMarkValue(ctx.parsed.y);
-              return `${discipline}: ${formatted}${ctx.dataIndex === pbIndex ? " (PB)" : ""}`;
-            },
-          },
-        },
-      },
-    },
-  });
-}
-
-document.getElementById("disciplineSelect").addEventListener("change", e => renderChart(e.target.value));
 document.getElementById("getDataButton").addEventListener("click", loadCareer);
 
 getCachedList("athletes", `${API_BASE_URL}/athletes/list`).then(athletes => {
