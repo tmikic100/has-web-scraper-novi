@@ -1,96 +1,60 @@
-"""
-Builds the Postgres database (Railway, via db.py/DATABASE_URL -- see that module's docstring;
-this used to build a local athletics.db SQLite file instead) from the parsed
-tablice_sezone/<year>/<file> season tables plus the has.hr club directory
-(tablice_sezone/klubovi/page_N.html), using the normalized schema
-(season/club/athlete/athlete_alias/clubathlete/discipline/wapoint/race/raceathlete).
+"""Step 3 of the weekly update: load the parsed season tables into the
+database (schema: SCHEMA_SQL below; backend: app/db.py).
 
-Processes seasons newest -> oldest and stops as soon as a season contains no result for
-club "AGR" -- those are the seasons that matter, and this is the boundary where AGR (as a
-club code) stops existing in the historical data.
+Reads data/tablice_sezone/<year>/* (every year, newest first) and the club
+directory in data/tablice_sezone/klubovi/.
 
-Incremental by default (see Loader.load_existing_state): existing rows are kept and only
-added to, rather than wiped and rebuilt from that run's scrape alone. This matters because
-has.hr's own season table pages only ever show each athlete's current season-best per
-discipline -- a mark superseded by a new PB simply disappears from has.hr's page (and
-downloader.py re-fetches the current year's file fresh every run, per its FORCE_REFRESH_YEARS).
-Keeping the DB across runs is what lets earlier-in-the-season marks survive being superseded,
-which is what makes rank progression across a season (see wa_ranking.py) meaningful instead
-of only ever reflecting whatever's currently on top. Pass --fresh to wipe and rebuild anyway
-(needed after a schema change, since only the fresh path runs SCHEMA_SQL).
+Incremental by default: what's already in the database is kept and only new
+results are added. That matters because has.hr's season tables only show
+each athlete's current season best per event; an earlier mark that was
+beaten disappears from has.hr but stays in ours, which is what makes rank
+progression over a season possible (pipeline/wa_ranking.py).
+
+  python -m pipeline.build_db           incremental update
+  python -m pipeline.build_db --fresh   wipe and rebuild (needed after a
+                                        schema or discipline-name change)
+  python -m pipeline.build_db --test [--test-week N]   fixture data, SQLite only
+
+How one result line becomes rows: Loader.load_row.
 """
 
-# io: lets us wrap stdout with a different text encoding (see below).
-# re: regular expressions.
-# db: this project's own Postgres connection helper (see db.py) -- wraps
-#     psycopg2 with sqlite3-style ergonomics (conn.execute(sql, params),
-#     '?' placeholders, executemany/executescript), since this module (and
-#     api.py, wa_ranking.py) were all originally written directly against
-#     sqlite3 before the pipeline moved onto Railway Postgres.
-# sys: access to the running interpreter's stdout, argv, etc.
-# unicodedata: Unicode character database -- used here to strip accents off
-#              letters (č -> c) for building a case/accent-insensitive
-#              search key.
 import io
 import re
 import sys
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
-import db
+from app import db
 
-# On some setups (notably Windows consoles), Python's default stdout
-# encoding isn't UTF-8, which would crash any `print()` of Croatian
-# diacritics (č, ć, ž, š, đ). This detects that case and swaps stdout for a
-# TextIOWrapper that always encodes as UTF-8, so printing accented names
-# works regardless of the terminal's default codepage.
+# Windows consoles may not print Croatian letters otherwise.
 if sys.stdout.encoding.lower() != 'utf-8':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
-# Importing specific names from our own other modules in this project.
-# Python runs the imported module's top-level code once (defining these
-# functions/constants), then binds the names we asked for into this file's
-# namespace -- after this, `parse_file(...)` here calls the exact same
-# function object defined in parse_tables.py.
-from parse_tables import parse_file, parse_clubs_page, normalize_mark, normalize_discipline_name
-from wa_scoring import Scorer, HIGHER_IS_BETTER_COLUMNS, norm_col
-from score_agr_2025 import resolve_column
+from pipeline.parse_tables import (parse_file, parse_clubs_page, normalize_mark, normalize_discipline_name,
+                          combined_event_name)
+from pipeline.wa_scoring import Scorer, HIGHER_IS_BETTER_COLUMNS, norm_col, resolve_column
 
-BASE_DIR = Path(__file__).parent
-DATA_DIR = BASE_DIR / 'tablice_sezone'
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / 'data' / 'tablice_sezone'
 CLUBS_DIR = DATA_DIR / 'klubovi'
 
-# The real pipeline and --test both connect to the SAME Postgres database
-# (db.DATABASE_URL) now, rather than separate SQLite files -- isolated from
-# each other by Postgres SCHEMA instead. `SET search_path` (see build())
-# scopes every unqualified table name in SCHEMA_SQL/Loader to whichever of
-# these is active, so nothing else in this file needs to know which one is
-# in play.
+# Postgres schemas in production; locally data/athletics.db and
+# data/athletics_test_build.db (see app/db.py).
 PROD_SCHEMA = 'public'
 TEST_SCHEMA = 'test_build'
 
 # --- Test mode (--test) ---------------------------------------------------
-# A small, fully synthetic dataset used to try out/demonstrate the
-# incremental-loading behavior above without touching the real
-# tablice_sezone/athletics.db at all. Laid out to mirror the real thing:
-#   test_data/tablice_sezone/klubovi/page_1.html  -- 3 fake clubs (AGR/TST/DEM)
-#   test_data/tablice_sezone/2025/ssm25.html      -- one fixed snapshot, never
-#                                                     changes (simulates a
-#                                                     closed past season)
-#   test_data/tablice_sezone/2026/ssm26.html      -- the "live" file that gets
-#                                                     overwritten by --test-week
-#   test_data/snapshots/week1_ssm26.html          -- source for week 1
-#   test_data/snapshots/week2_ssm26.html          -- source for week 2 (some
-#                                                     marks improved, one new
-#                                                     athlete, one wind-aided
-#                                                     mark, some unchanged --
-#                                                     see the file itself)
-# `--test-week N` copies the matching snapshot over 2026/ssm26.html before
-# build() runs, then build() proceeds exactly as it would for real data --
-# same incremental cache-based dedup, same AGR-boundary logic, nothing here
-# is a special case in the loading code itself.
-TEST_DATA_DIR = BASE_DIR / 'test_data' / 'tablice_sezone'
-TEST_SNAPSHOTS_DIR = BASE_DIR / 'test_data' / 'snapshots'
+# A small synthetic dataset under data/test_data/ for trying incremental
+# loading without touching real data:
+#   tablice_sezone/klubovi/page_1.html  3 fake clubs (AGR/TST/DEM)
+#   tablice_sezone/2025/ssm25.html      a closed past season (never changes)
+#   tablice_sezone/2026/ssm26.html      the "live" file, overwritten by --test-week
+#   snapshots/weekN_ssm26.html          what has.hr would show in week N
+# --test-week N copies snapshot N over 2026/ssm26.html, then the normal
+# build runs; nothing in the loading code is test-specific.
+TEST_DATA_DIR = BASE_DIR / 'data' / 'test_data' / 'tablice_sezone'
+TEST_SNAPSHOTS_DIR = BASE_DIR / 'data' / 'test_data' / 'snapshots'
 
 # IND (unattached athletes) isn't a real club, so it doesn't appear in the has.hr club
 # directory -- seed it explicitly.
@@ -98,16 +62,9 @@ PSEUDO_CLUBS = {
     'IND': 'Individualno',
 }
 
-# Genuinely age/equipment-adjusted variants already get distinct discipline *names* in the
-# source (confirmed while normalizing discipline names -- see parse_tables.py), so a keyword
-# match on the name is enough to classify scoring direction even for non-"standard" (youth)
-# disciplines that have no official WA table entry and thus aren't covered by
-# wa_scoring.HIGHER_IS_BETTER_COLUMNS.
-# Matched against the *normalized* discipline name (Croatian side only, see
-# normalize_discipline_name), not the raw bilingual source string.
-# A tuple (parentheses) rather than a list is used here since this is a
-# fixed, never-modified collection -- tuples signal "this won't change" the
-# same way ALL_CAPS naming signals "this is a constant".
+# Bigger mark = better for these events (jumps, throws, combined events, hour
+# runs measured in distance). Matched against the normalized discipline name,
+# so it also covers youth variants that have no WA scoring table.
 HIGHER_IS_BETTER_KEYWORDS = (
     'Dalj', 'Disk', 'Kladivo', 'Koplje', 'Kugla', 'Loptica', 'Motka', 'Troskok',
     'Vis', 'Vortex',
@@ -122,28 +79,12 @@ HIGHER_IS_BETTER_KEYWORDS = (
 # HRVATSKE", "REPR. SJ.ZAP. HRVATSKE"); anything else (e.g. "AGRAM, ZAGREB") is a club team.
 REPRESENTATIVE_TEAM_PREFIXES = ('REPREZENTACIJA', 'REPR.', 'REPREZ.')
 
-# A triple-quoted string holding the entire database schema as raw SQL text.
-# conn.executescript() (used down in build()) runs every statement in this
-# string in order, in one call, which is how all 9 tables + 6 indexes below
-# get created for a brand-new database.
-#
-# Postgres-specific notes vs. this schema's original SQLite form (ported
-# when the pipeline moved off a committed athletics.db file onto Railway
-# Postgres -- see db.py):
-#   - INTEGER PRIMARY KEY (SQLite's rowid-alias autoincrement) -> SERIAL
-#     PRIMARY KEY (Postgres' own autoincrement-via-sequence).
-#   - TINYINT(1) -> SMALLINT. These columns store plain 0/1 (see e.g.
-#     int(indoor) at every INSERT site below), never Python bool/Postgres
-#     BOOLEAN -- keeping them integer-typed means every existing
-#     int(x)/bool(row[...]) call site in this codebase still works
-#     unchanged, instead of also chasing down an int<->bool cast at each one.
-#   - REAL -> DOUBLE PRECISION. SQLite's REAL is already 8-byte (same as a
-#     Python float); Postgres' REAL is only 4-byte single precision, so
-#     keeping REAL here would silently lose precision on every mark_value.
-#   - Partial UNIQUE indexes (... WHERE scrape_date IS NOT NULL) and the
-#     ON CONFLICT(...) ... DO UPDATE SET col = excluded.col upsert syntax in
-#     wa_ranking.py both already match Postgres' own syntax exactly (SQLite
-#     borrowed both straight from Postgres) -- nothing to change there.
+# Full schema, run once for a new database (build() checks for the season
+# table). Columns that were added later live in ENSURE_SQL so existing
+# databases pick them up without --fresh.
+# Written for Postgres; app/db.py translates SERIAL for SQLite. Flags are
+# SMALLINT 0/1 (not BOOLEAN) and decimals DOUBLE PRECISION (Postgres' REAL is
+# only 4 bytes).
 SCHEMA_SQL = """
 CREATE TABLE season (
     id   SERIAL PRIMARY KEY,
@@ -280,14 +221,8 @@ CREATE UNIQUE INDEX idx_rank_snapshot_test
     ON rank_snapshot(raceathlete_id, scrape_week) WHERE scrape_week IS NOT NULL;
 """
 
-# Run against EVERY build() call, fresh or incremental (unlike SCHEMA_SQL,
-# which only runs once for a brand-new database) -- IF NOT EXISTS makes this
-# safe to repeat forever: a no-op once the table/indexes are already there,
-# but it's what lets a pre-existing athletics.db (built before rank_snapshot
-# existed) pick up the new table without needing --fresh, which would
-# otherwise defeat the whole point of incremental builds by wiping the race
-# history --fresh is meant to be an escape hatch for, not a requirement for
-# every future schema addition.
+# Runs on every build. Everything here is IF NOT EXISTS, so it's safe to
+# repeat and lets existing databases gain new tables/columns without --fresh.
 ENSURE_SQL = """
 CREATE TABLE IF NOT EXISTS rank_snapshot (
     id             SERIAL PRIMARY KEY,
@@ -314,19 +249,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rank_snapshot_real
     ON rank_snapshot(raceathlete_id, scrape_date) WHERE scrape_date IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rank_snapshot_test
     ON rank_snapshot(raceathlete_id, scrape_week) WHERE scrape_week IS NOT NULL;
+
+-- Controls whether a club shows up in the public /clubs/list autocomplete
+-- (see api.py's admin endpoints) -- defaults every existing/new club to
+-- visible, so this is purely additive and changes nothing until an admin
+-- explicitly hides one.
+ALTER TABLE club ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- club_id (relays): the club behind the team name ("AGRAM, ZAGREB"), so a
+-- relay counts for club records even when has.hr lists no runners
+-- (2002-2008). age_groups (relays): every age-group season table listing it
+-- ("mj,jj,ss") -- api.py's records accept a relay for those age groups.
+ALTER TABLE race ADD COLUMN IF NOT EXISTS club_id INTEGER;
+ALTER TABLE race ADD COLUMN IF NOT EXISTS age_groups TEXT;
+
+-- build_info.data_version: when the data last changed (set at the end of
+-- every build). The API caches responses per version (app/api.py).
+CREATE TABLE IF NOT EXISTS build_info (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
 """
+
+# Age-group file codes, youngest first (U14 ... senior).
+AGE_GROUP_ORDER = ('md', 'dd', 'mj', 'jj', 'ms', 'ss')
+# club_name_key: accent-free uppercase words, so relay team names
+# ("MLADOST, ZAGREB") can be matched to club directory names ("HAAK Mladost").
+CLUB_NAME_KEY_RE = re.compile(r'[^A-Z0-9]+')
+
+
+def club_name_key(text):
+    """"HAAK Mladost" -> "HAAK MLADOST"; "Čakovec" -> "CAKOVEC"."""
+    folded = unicodedata.normalize('NFKD', text or '').encode('ascii', 'ignore').decode().upper()
+    return CLUB_NAME_KEY_RE.sub(' ', folded).strip()
 
 
 def normalize_name_key(name):
-    """Turns a name into an accent-insensitive, case-insensitive, whitespace-
-    normalized "key" used to recognize the same athlete across different
-    spellings/typos of their name, e.g. "Ivan Šimić" and "IVAN SIMIC" should
-    both map to the same key."""
-    # NFKD ("decomposed") Unicode normalization splits an accented letter
-    # like "č" into two separate Unicode characters: the base letter "c" plus
-    # a separate "combining caron" mark. unicodedata.combining(c) tells us
-    # whether a character IS one of those combining marks, so the join()
-    # below keeps only the base letters and drops every accent mark.
+    """Accent-, case- and whitespace-insensitive key for matching the same
+    athlete across spellings ("Ivan Šimić" and "IVAN SIMIC")."""
     decomposed = unicodedata.normalize('NFKD', name)
     stripped = ''.join(c for c in decomposed if not unicodedata.combining(c))
     return re.sub(r'\s+', ' ', stripped).strip().upper()
@@ -337,9 +295,6 @@ def is_higher_is_better(discipline_name, wa_column):
     combined events) rather than a smaller one (times)."""
     if wa_column and norm_col(wa_column) in HIGHER_IS_BETTER_COLUMNS:
         return True
-    # any(...) returns True as soon as one item in the generator expression
-    # is truthy, without checking the rest -- here, "does any of these
-    # keywords appear somewhere in the discipline name?"
     return any(kw in discipline_name for kw in HIGHER_IS_BETTER_KEYWORDS)
 
 
@@ -349,8 +304,6 @@ def is_club_team(relay_team_name):
     team, or when there's no team name to check at all."""
     if not relay_team_name:
         return True
-    # str.startswith() can take a TUPLE of prefixes (not just one string)
-    # and returns True if the string starts with ANY of them.
     return not relay_team_name.strip().upper().startswith(REPRESENTATIVE_TEAM_PREFIXES)
 
 
@@ -359,36 +312,21 @@ def format_mark(value, higher_is_better):
     Not used for scoring (mark_value is authoritative there) -- WA book's own text isn't
     retained by wa_scoring.py, so this is a display-only reconstruction."""
     if higher_is_better:
-        # f'{value:.2f}' is an f-string with a "format spec": .2f means
-        # "format this as a fixed-point decimal with exactly 2 digits after
-        # the decimal point", e.g. 7.1 -> "7.10".
         return f'{value:.2f}'
     if value >= 60:
-        # divmod(a, b) returns (a // b, a % b) in one call -- here, how many
-        # whole minutes fit into `value` seconds, and the leftover seconds.
         minutes, seconds = divmod(value, 60)
-        # `05.2f` means "pad with leading zeros to at least 5 characters
-        # total (including the decimal point and 2 decimal digits)", so
-        # 3.5 seconds prints as "03.50", not "3.5" or " 3.50".
         return f'{int(minutes)}:{seconds:05.2f}'
     return f'{value:.2f}'
 
 
 class Loader:
-    """Bundles the whole load process's mutable state (in-memory caches,
-    the open DB connection, the WA-points Scorer) into one object, so the
-    many `get_*_id`/`load_row` methods below can share that state via
-    `self.` without a long chain of function arguments being threaded
-    through every call."""
+    """Holds the state of one build: the connection, in-memory id caches and
+    the WA Scorer. load_row() is the entry point for each parsed result."""
 
     def __init__(self, conn, clubs_dir=CLUBS_DIR):
         self.conn = conn
         self.clubs_dir = clubs_dir
-        # Each of these caches maps some "natural key" (e.g. an athlete's
-        # normalized name + birth year) to the numeric primary-key id
-        # SQLite assigned that row -- so we only ever look a row up by its
-        # real-world identity once per run, and after that just reuse the
-        # cached id instead of re-querying the database every time.
+        # Natural key -> database id, so each row is looked up once per run.
         self.athlete_cache = {}
         self.club_cache = {}
         self.season_cache = {}
@@ -397,28 +335,14 @@ class Loader:
         self.standard_populated = set()  # discipline_ids already given wapoint rows
         self.race_cache = {}  # physical-race identity -> race_id (see _race_key)
         self.new_race_count = 0  # races actually inserted this run (vs already-known)
+        self.relay_state = {}  # relay race_id -> (club_id, age_groups) as stored
+        self.team_clubs = {}  # (club name key, city key) -> {(words dropped, club code)}
         self.scorer = Scorer()
 
     def load_existing_state(self):
-        """Populates every cache from a pre-existing DB instead of starting blank, so a
-        re-run against an already-populated athletics.db is a true incremental update: rows
-        that already exist (same natural key) are recognized and left alone, and only
-        genuinely new ones (e.g. a new race has.hr appended to the current season's file
-        since the last run) get inserted. Without this, get_athlete_id/get_discipline_id/
-        get_season_id would blindly re-INSERT rows already present and crash on their UNIQUE
-        constraints -- they were only ever safe because build() used to unlink() and recreate
-        athletics.db from scratch on every run, discarding whatever it produced last time,
-        including any results has.hr had since replaced with a newer season-best on its own
-        site (has.hr's season table pages carry only the current best per athlete/discipline,
-        confirmed empirically: >1 race per athlete/discipline/season is the ~1-2% exception
-        even across full completed seasons -- see conversation). Keeping the DB and adding
-        only what's new is what actually preserves that earlier history across weekly runs."""
-        # Looping directly over `self.conn.execute(sql)` (instead of first
-        # calling .fetchall()) iterates the query results one row at a time
-        # -- each row unpacks straight into the loop variables here since
-        # every SELECT below returns exactly as many columns as there are
-        # loop variables. This is equivalent to fetchall() for these small
-        # tables, just a slightly more memory-frugal habit for larger ones.
+        """Fills the caches from an existing database, so an incremental run
+        recognizes rows it already has (same natural key) and only inserts
+        new ones."""
         for year, season_id in self.conn.execute('SELECT year, id FROM season'):
             self.season_cache[year] = season_id
         for name_key, birth_year, athlete_id in self.conn.execute(
@@ -445,12 +369,13 @@ class Loader:
                 SELECT discipline_id, season_id, info, mark, date, city, id
                 FROM race WHERE info IS NOT NULL"""):
             self.race_cache[(discipline_id, season_id, info, mark, perf_date, city)] = race_id
+        for race_id, club_id, age_groups in self.conn.execute(
+                'SELECT id, club_id, age_groups FROM race WHERE info IS NOT NULL'):
+            self.relay_state[race_id] = (club_id, age_groups)
 
     def get_season_id(self, year):
-        """"Get or create" pattern used throughout this class: return the
-        cached id if we've already seen this year, otherwise INSERT a new
-        row and cache the id Postgres just assigned it (via `RETURNING id`,
-        psycopg2's equivalent of sqlite3's `cur.lastrowid`) for next time."""
+        """Get-or-create, like the other get_*_id methods: cached id, or
+        INSERT and cache the new id."""
         if year in self.season_cache:
             return self.season_cache[year]
         cur = self.conn.execute('INSERT INTO season(year) VALUES (?) RETURNING id', (year,))
@@ -464,12 +389,7 @@ class Loader:
         a fresh DB) -- `ON CONFLICT ... DO NOTHING` makes re-running this
         against clubs already in the DB a harmless no-op."""
         self.known_club_codes = set()
-        # Path.glob('page_*.html') finds every file matching that wildcard
-        # pattern in CLUBS_DIR. sorted(..., key=...) with a lambda sorts
-        # them numerically by the page number embedded in the filename
-        # (p.stem is the filename without its extension, e.g. "page_3";
-        # .split('_')[1] pulls out "3"), rather than alphabetically (which
-        # would wrongly put "page_10" before "page_2").
+        # Numeric page order (page_10 after page_9).
         for page in sorted(self.clubs_dir.glob('page_*.html'), key=lambda p: int(p.stem.split('_')[1])):
             for code, name, city in parse_clubs_page(page):
                 if code in self.known_club_codes:
@@ -487,11 +407,38 @@ class Loader:
                 'ON CONFLICT (short_name) DO NOTHING',
                 (code, name),
             )
+        # Index for club_for_team: every trailing part of a club's name
+        # ("AK Novi Zagreb" -> "AK NOVI ZAGREB", "NOVI ZAGREB", "ZAGREB"),
+        # with how many leading words were dropped to get it.
+        self.team_clubs = {}
+        for code, name, city in self.conn.execute('SELECT short_name, name, city FROM club'):
+            words = club_name_key(name).split()
+            for dropped in range(len(words)):
+                key = (' '.join(words[dropped:]), club_name_key(city))
+                self.team_clubs.setdefault(key, set()).add((dropped, code))
+
+    def club_for_team(self, team_name):
+        """Club id for a relay team name "MLADOST, ZAGREB" or
+        "KVARNER-AUTOTRANS, RIJEKA" (sponsor after a hyphen), matched on
+        name and city; None when no single club fits (defunct clubs,
+        national teams)."""
+        name, _, city = (team_name or '').rpartition(',')
+        if not name:
+            return None
+        parts = name.split('-')
+        for n in range(len(parts), 0, -1):
+            candidates = self.team_clubs.get((club_name_key('-'.join(parts[:n])), club_name_key(city)))
+            if candidates:
+                # The club whose own name needed the fewest words dropped:
+                # "ZAGREB, ZAGREB" is AK Zagreb, not AK Novi Zagreb.
+                fewest = min(dropped for dropped, _ in candidates)
+                codes = {code for dropped, code in candidates if dropped == fewest}
+                return self.get_club_id(codes.pop()) if len(codes) == 1 else None
+        return None
 
     def resolve_club_code(self, code):
-        # any code not in the current has.hr club directory (defunct/renamed clubs, or
-        # parser artifacts like a stray city name) is treated as unattached, per instruction:
-        # only clubs actually on the scraped list count as "standard" clubs.
+        # Codes not in has.hr's current club directory (defunct or renamed
+        # clubs, parser leftovers) count as unattached.
         if not code or code not in self.known_club_codes:
             return 'IND'
         return code
@@ -505,26 +452,17 @@ class Loader:
         return club_id
 
     def get_athlete_id(self, name, birth_year, birth_date, gender, year):
-        """`gender` is None for mixed-relay legs (row.gender == 'X' at the race
-        level doesn't tell us any individual leg runner's own gender) --
-        unlike individual races and single-gender relays, where it's always
-        reliably 'M'/'F'. Coercing that unknown case to int(None == 'F') == 0
-        used to silently record every such athlete as male; instead `female`
-        is left NULL until a reliable (non-mixed-relay) sighting resolves it,
-        here or in a later/earlier season -- see conversation for a concrete
-        case (a female athlete first seen as a mixed-relay leg)."""
+        """Get-or-create an athlete by (name key, birth year).
+
+        `gender` is None for mixed-relay runners: the race is mixed, so it
+        says nothing about the runner. `female` then stays NULL until a
+        result that does tell us fills it in."""
         name_key = normalize_name_key(name)
         cache_key = (name_key, birth_year)
         athlete_id = self.athlete_cache.get(cache_key)
-        # `int(gender == 'F')` converts the boolean comparison into 1 or 0
-        # (True -> 1, False -> 0) for storage as a TINYINT column -- but only
-        # when gender is known at all; otherwise female stays Python's None,
-        # which sqlite3 stores as SQL NULL.
         female = None if gender is None else int(gender == 'F')
         if athlete_id is None:
-            # First time we've ever seen this (name_key, birth_year) pair
-            # (in this run OR, thanks to load_existing_state, in any prior
-            # run) -- insert a brand new athlete row.
+            # New athlete.
             cur = self.conn.execute(
                 'INSERT INTO athlete(name_key, name, female, birth_year, birthday) '
                 'VALUES (?, ?, ?, ?, ?) RETURNING id',
@@ -533,10 +471,7 @@ class Loader:
             athlete_id = cur.fetchone()[0]
             self.athlete_cache[cache_key] = athlete_id
         else:
-            # Already know this athlete -- opportunistically fill in details
-            # we might not have had before. Both UPDATEs are deliberately
-            # scoped with "AND ... IS NULL" so they only ever fill in a gap,
-            # never overwrite a previously-confirmed value with a worse one.
+            # Known athlete: only fill gaps, never overwrite known values.
             if birth_date:
                 self.conn.execute(
                     'UPDATE athlete SET birthday = ?, name = ? WHERE id = ? AND birthday IS NULL',
@@ -547,12 +482,8 @@ class Loader:
                     'UPDATE athlete SET female = ? WHERE id = ? AND female IS NULL',
                     (female, athlete_id),
                 )
-        # Record this exact spelling of the athlete's name as a known alias
-        # (e.g. a maiden name, or a typo has.hr later fixed), so search can
-        # still find them by an old spelling too. ON CONFLICT ... DO NOTHING
-        # means "if this exact (athlete_id, name_variant) pair is already
-        # recorded, just silently do nothing instead of erroring on the
-        # UNIQUE constraint."
+        # Every spelling seen is kept as an alias, so search finds old
+        # spellings and maiden names too.
         self.conn.execute(
             'INSERT INTO athlete_alias(athlete_id, name_variant, source_year) '
             'VALUES (?, ?, ?) ON CONFLICT (athlete_id, name_variant) DO NOTHING',
@@ -578,25 +509,30 @@ class Loader:
             print(f"  WARN {name} ({year}): conflicting club codes in same season, "
                   f"keeping first seen")
 
-    def get_discipline_id(self, raw_name, age_group_code, gender, indoor, non_club_relay=False):
-        name = normalize_discipline_name(raw_name, age_group_code)
-        # Mixed-gender relays (has.hr header says "Mixed", gender='X') used to
-        # fall straight into `female = gender == 'F'` -> False, silently
-        # dumping them into the MEN'S "4x100m"/"4x400m" bucket (wrong results
-        # AND wa_points always None, since gender 'X' matches neither of the
-        # Scorer's 'M'/'F' tables). Giving them their own discipline name
-        # keeps them out of the men's bucket entirely; see _score_gender
-        # below for why scoring them still works despite the WA mixed-relay
-        # table only existing under 'M'/'F' keys internally.
+    def get_discipline_id(self, raw_name, age_group_code, gender, indoor, non_club_relay=False,
+                          combined_version=None):
+        # Combined events carry their version (event set and implements) in
+        # the name, so U18 heptathlon and senior heptathlon stay separate
+        # (see parse_tables.combined_version_label).
+        combined = combined_event_name(raw_name)
+        if combined:
+            name = f'{combined} ({combined_version})' if combined_version else combined
+        else:
+            name = normalize_discipline_name(raw_name, age_group_code)
+        # Mixed relays get their own discipline ("4x400m (mix)"), stored with
+        # female = 0; see load_row for how they're scored.
         if gender == 'X':
             name += ' (mix)'
-        # Same idea for a non-club relay (e.g. "REPREZENTACIJA HRVATSKE") --
-        # keep it out of the club's own "4x100m" record bucket, but still
-        # give it a named, visible discipline instead of just excluding it.
+        # National-team relays ("REPREZENTACIJA HRVATSKE") get their own
+        # "... - ne klubska" discipline so they never count as a club's.
         if non_club_relay:
             name += ' - ne klubska'
-        female = gender == 'F'
-        key = (name, female, indoor)
+        return self.discipline_id_for(name, gender == 'F', indoor), name
+
+    def discipline_id_for(self, name, female, indoor):
+        """Id of the discipline with this exact (canonical) name, created on
+        first use."""
+        key = (name, bool(female), bool(indoor))
         entry = self.discipline_cache.get(key)
         if entry is None:
             higher = is_higher_is_better(name, None)
@@ -605,14 +541,9 @@ class Loader:
                 'VALUES (?, ?, ?, 0, ?) RETURNING id',
                 (name, int(indoor), int(female), int(higher)),
             )
-            discipline_id = cur.fetchone()[0]
-            entry = (discipline_id, higher)
+            entry = (cur.fetchone()[0], higher)
             self.discipline_cache[key] = entry
-        # Only the id and the (possibly re-derived) canonical name are
-        # actually useful to callers -- entry[1] (higher_is_better) is kept
-        # in the cache tuple for completeness but isn't returned here, since
-        # every caller so far only ever needed the id/name pair.
-        return entry[0], name
+        return entry[0]
 
     def maybe_populate_wapoint(self, discipline_id, wa_column, gender):
         """Lazily fills in the wapoint (mark -> WA points) lookup table for
@@ -628,16 +559,10 @@ class Loader:
         self.standard_populated.add(discipline_id)
         self.conn.execute('UPDATE discipline SET standard = 1 WHERE id = ?', (discipline_id,))
         higher = column in HIGHER_IS_BETTER_COLUMNS
-        # A list comprehension building one tuple per (mark_value, points)
-        # entry in the WA table, ready to hand to executemany() below.
-        # dict.items() iterates (key, value) pairs together.
         rows = [
             (discipline_id, format_mark(value, higher), value, points)
             for value, points in table.items()
         ]
-        # executemany runs the same SQL statement once per tuple in `rows`,
-        # much faster than looping in Python and calling .execute() one row
-        # at a time (fewer round-trips between Python and SQLite).
         self.conn.executemany(
             'INSERT INTO wapoint(discipline_id, mark, mark_value, points) '
             'VALUES (?, ?, ?, ?) ON CONFLICT (discipline_id, mark_value) DO NOTHING',
@@ -645,15 +570,13 @@ class Loader:
         )
 
     def load_row(self, row):
-        """Same physical result often gets re-published once per age-group file the
-        participant(s) qualify for (confirmed against the raw data: identical mark/date/
-        location repeated verbatim across e.g. dd/jj/mj/ss files for one performance) -- race
-        is a physical event, not an age-group listing, so a re-listing must reuse the existing
-        race row. raceathlete no longer stores anything that varies per age-group listing
-        (agegroup_id/rank were dropped -- ranking is now derived from birth year, not has.hr's
-        own category), so inserting into raceathlete(race_id, athlete_id) with
-        ON CONFLICT ... DO NOTHING naturally collapses re-listings into the single existing
-        row via UNIQUE(race_id, athlete_id)."""
+        """Loads one ParsedRow.
+
+        has.hr repeats the same result in every age-group table the athlete
+        qualifies for (identical mark, date and venue in dd/mj/jj/ss...). A race
+        row is the physical result, so a repeat reuses it: race_cache finds it
+        by its natural key (race_key below), and raceathlete's
+        UNIQUE(race_id, athlete_id) drops the duplicate link."""
         season_id = self.get_season_id(row.year)
         # Computed up front (not just inside the relay branch below) since
         # get_discipline_id needs to know it too, to route a non-club relay
@@ -662,20 +585,15 @@ class Loader:
         discipline_id, disc_name = self.get_discipline_id(
             row.discipline, row.age_group_code, row.gender, row.indoor,
             non_club_relay=row.is_relay and not club_team,
+            combined_version=row.combined_version,
         )
         mark_value = normalize_mark(row.mark_raw)
 
         wa_column = resolve_column(row.discipline, row.gender, row.age_group_code, row.indoor)
         wa_points = None
         if wa_column:
-            # Mixed relays (gender='X') score against the WA mixed-relay
-            # table, which is gender-symmetric (identical mark->points for
-            # men's and women's books alike) and so was only ever cached
-            # under 'M'/'F' keys like every other column -- 'X' itself isn't
-            # a real key in Scorer.tables, so it's normalized to 'M' here
-            # purely for this lookup. get_discipline_id above still saw the
-            # real 'X', which is what keeps mixed relays in their own
-            # discipline bucket.
+            # Mixed relays score against WA's mixed table, which is stored
+            # under 'M' like every other column.
             score_gender = 'M' if row.gender == 'X' else row.gender
             self.maybe_populate_wapoint(discipline_id, wa_column, score_gender)
             if mark_value is not None:
@@ -690,10 +608,7 @@ class Loader:
             )
             self.note_club_membership(athlete_id, club_id, season_id, row.year, row.name)
 
-            # This tuple is the "natural key" identifying one physical
-            # individual race -- see load_existing_state's matching cache
-            # population and the module docstring's note on why this is
-            # what makes incremental updates (and re-listing dedup) work.
+            # Natural key of an individual race (load_existing_state mirrors it).
             race_key = (discipline_id, season_id, athlete_id, row.mark_raw, row.perf_date,
                         row.location)
             race_id = self.race_cache.get(race_key)
@@ -731,6 +646,17 @@ class Loader:
                 race_id = cur.fetchone()[0]
                 self.race_cache[race_key] = race_id
                 self.new_race_count += 1
+            # The team's club and every age-group file listing this relay
+            # (see ENSURE_SQL). Re-checked on every sighting so existing rows
+            # pick both up too; only written when something changed.
+            stored_club, stored_groups = self.relay_state.get(race_id, (None, None))
+            groups = set(filter(None, (stored_groups or '').split(','))) | {row.age_group_code}
+            groups = ','.join(g for g in AGE_GROUP_ORDER if g in groups)
+            club_id = self.club_for_team(row.relay_team_name) if club_team else None
+            if (club_id, groups) != (stored_club, stored_groups):
+                self.conn.execute('UPDATE race SET club_id = ?, age_groups = ? WHERE id = ?',
+                                  (club_id, groups, race_id))
+                self.relay_state[race_id] = (club_id, groups)
             # Link every leg runner of this relay to the same race row --
             # this is *why* a relay race can have multiple raceathlete rows
             # (one per leg) where an individual race only ever has one.
@@ -747,10 +673,7 @@ class Loader:
 
 
 def season_files(year_dir):
-    """Returns every season-table file inside one year's folder, sorted by
-    filename. A generator expression `(p for p in ... if ...)` inside
-    sorted() filters year_dir's contents down to just .html/.htm/.txt files
-    before sorting them."""
+    """Season-table files in one year folder, sorted by name."""
     return sorted(
         p for p in year_dir.iterdir()
         if p.suffix.lower() in ('.html', '.htm', '.txt')
@@ -758,35 +681,18 @@ def season_files(year_dir):
 
 
 def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
-    """Incremental by default: existing rows in `schema` are kept and only added to, so a
-    result has.hr later drops from its own season table (superseded by a new season-best)
-    stays in ours -- see Loader.load_existing_state. Pass fresh=True (or --fresh on the CLI)
-    to wipe and rebuild from scratch instead, e.g. after a schema change: an incremental run
-    against tables from an older schema version will fail (missing/renamed columns), since only
-    the fresh path runs SCHEMA_SQL.
+    """Loads every year folder in data_dir into `schema`.
 
-    data_dir defaults to the real tablice_sezone/, but --test (see main()) points it at the
-    small synthetic fixture set under test_data/, and passes schema=TEST_SCHEMA instead of the
-    real PROD_SCHEMA -- everything below runs identically either way, since it never
-    references the module-level DATA_DIR/CLUBS_DIR/PROD_SCHEMA constants directly once inside
-    this function."""
-    conn = db.connect()
-    if fresh:
-        # Drop the whole schema (not just its tables) and recreate it empty
-        # -- the Postgres equivalent of unlinking and recreating a SQLite
-        # file -- so a fresh run starts from a genuinely clean slate.
-        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-    conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-    conn.commit()
-    # Every unqualified table name in SCHEMA_SQL/ENSURE_SQL/Loader's queries
-    # below resolves against whichever schema is active in THIS session --
-    # that's what lets --test run against TEST_SCHEMA with zero other
-    # changes to any query in this file.
-    conn.execute(f'SET search_path TO "{schema}"')
-    is_new_db = conn.execute(
-        "SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = 'season'",
-        (schema,),
-    ).fetchone() is None
+    fresh=True wipes the schema first and runs SCHEMA_SQL; otherwise the
+    existing data is kept and only new results are added. An incremental run
+    on a database from an older schema version fails on missing columns, so
+    use --fresh after schema changes.
+
+    --test passes the fixture folder and TEST_SCHEMA; nothing else differs."""
+    print(f"Target: {db.describe(schema)}{' (fresh)' if fresh else ''}")
+    db.prepare(schema, fresh=fresh)
+    conn = db.connect(schema)
+    is_new_db = not conn.table_exists('season')
     if is_new_db:
         conn.executescript(SCHEMA_SQL)
     conn.executescript(ENSURE_SQL)
@@ -795,12 +701,9 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
         loader.load_existing_state()
     loader.seed_clubs()
 
-    # data_dir.iterdir() lists every entry (files and folders) directly
-    # inside tablice_sezone/; the generator expression filters that down to
-    # just the year subfolders (excluding the "klubovi" folder), and
-    # sorted(..., reverse=True) orders them newest-year-first.
+    # Year folders only (skips klubovi/ and rekordi/), newest first.
     year_dirs = sorted(
-        (p for p in data_dir.iterdir() if p.is_dir() and p.name != 'klubovi'),
+        (p for p in data_dir.iterdir() if p.is_dir() and p.name.isdigit()),
         key=lambda p: int(p.name),
         reverse=True,
     )
@@ -811,28 +714,9 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
         year_parsed = []
         for path in season_files(year_dir):
             try:
-                # Append a (path, list_of_parsed_rows) pair for this file --
-                # kept together as a list of tuples so the AGR-boundary
-                # check below can inspect all of this year's rows before we
-                # commit to actually loading any of them into the DB.
                 year_parsed.append((path, parse_file(path)))
             except ValueError as e:
                 print(f"  WARN skip {path.name}: {e}")
-
-        # any(...) with a nested generator expression: walk every parsed
-        # row of every file for this year, and stop as soon as we find one
-        # individual (non-relay) result whose club code is "AGR". This is a
-        # compact way of writing what would otherwise be a small nested
-        # for-loop with a flag variable.
-        has_agr = any(
-            row.club_code == 'AGR'
-            for _path, rows in year_parsed
-            for row in rows
-            if not row.is_relay
-        )
-        if not has_agr:
-            print(f"Stopping at {year}: no AGR results found this season.")
-            break
 
         year_row_count = 0
         for path, rows in year_parsed:
@@ -842,11 +726,18 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
         total_rows += year_row_count
         print(f"{year}: loaded {year_row_count} rows from {len(year_parsed)} files")
 
-    # Nothing is actually saved to disk until commit() is called -- SQLite
-    # (like most databases) batches changes into a transaction, and this is
-    # what makes them durable. Committing once at the very end (rather than
-    # after every single insert) is both much faster and means a mid-run
-    # crash leaves the previous state untouched instead of a half-loaded DB.
+
+    # A new data version tells the API (and browsers) to drop cached responses.
+    conn.execute(
+        "INSERT INTO build_info(key, value) VALUES ('data_version', ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S'),),
+    )
+    # One commit at the end: a crash mid-run leaves the database untouched.
+    conn.commit()
+    # Fresh planner statistics: without them a club-records query can take
+    # seconds instead of a fraction of one.
+    conn.execute('ANALYZE')
     conn.commit()
 
     print("\n--- Summary ---")
@@ -861,39 +752,25 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
 
 
 if __name__ == '__main__':
-    # argparse: standard library module for parsing command-line arguments
-    # (e.g. `python build_db.py --fresh`) into a simple namespace object.
     import argparse
     import shutil
     parser = argparse.ArgumentParser()
-    # action='store_true' means "this is a flag, not a value-taking option"
-    # -- args.fresh is False unless --fresh was actually passed on the
-    # command line, in which case it becomes True.
     parser.add_argument('--fresh', action='store_true',
-                         help='wipe the target Postgres schema and rebuild from scratch '
+                         help='wipe the target database and rebuild from scratch '
                               'instead of the default incremental update (needed after a '
                               'schema change)')
     parser.add_argument('--test', action='store_true',
-                         help='build into the "test_build" Postgres schema from the small '
-                              'synthetic fixture set under test_data/ instead of the real '
-                              'tablice_sezone/ into "public" -- see the TEST_* constants '
-                              'above for the fixture layout')
+                         help='build the "test_build" SQLite database from the fixtures in '
+                              'data/test_data/ instead of the real data')
     parser.add_argument('--test-week', type=int,
-                         help='only valid with --test: copies test_data/snapshots/week{N}_ssm26.html '
-                              'over test_data/tablice_sezone/2026/ssm26.html before building, to '
-                              'simulate that week\'s has.hr scrape -- any N with a matching snapshot '
-                              'file works (not just 1/2), so you can add week3_ssm26.html, '
-                              'week4_ssm26.html, etc. yourself and just keep incrementing N. Run '
-                              '--test-list-weeks to see what snapshots currently exist')
+                         help='with --test: copy data/test_data/snapshots/week{N}_ssm26.html over '
+                              'the fixture 2026/ssm26.html first, simulating week N of has.hr '
+                              '(add more weekN files to simulate more weeks)')
     parser.add_argument('--test-list-weeks', action='store_true',
-                         help='list available test_data/snapshots/week{N}_ssm26.html files and exit')
+                         help='list the available test-week snapshots and exit')
     args = parser.parse_args()
 
     if args.test_list_weeks:
-        # Path.glob('week*_ssm26.html') finds every snapshot file regardless
-        # of N; re.findall pulls the number back out of each filename so we
-        # can list them in numeric (not alphabetical -- "week10" would
-        # otherwise sort before "week2") order.
         weeks = sorted(
             int(re.findall(r'\d+', p.stem)[0])
             for p in TEST_SNAPSHOTS_DIR.glob('week*_ssm26.html')
@@ -903,6 +780,9 @@ if __name__ == '__main__':
 
     if args.test_week is not None and not args.test:
         parser.error('--test-week requires --test')
+    if args.test and db.is_postgres():
+        parser.error('--test only runs against local SQLite -- unset DATABASE_URL '
+                     '(Postgres is production-only)')
 
     if args.test:
         if args.test_week is not None:

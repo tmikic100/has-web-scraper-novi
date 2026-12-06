@@ -21,23 +21,53 @@
 <div class="p-3 m-0 border-0">
   <div class="page-header">
     <h4 class="mb-1">Club records</h4>
-    <p class="text-muted mb-0">Best mark per discipline for a club's roster — one season or all-time.</p>
+    <p class="text-muted mb-0">
+      Best legal mark for a club's roster in each event of has.hr's national record lists,
+      by sex and age category — wind-assisted marks and national-team relays don't count.
+      All-time or one season.
+    </p>
   </div>
-  <div class="row mb-3">
-    <div class="input-group mb-1 autocomplete">
-      <span class="input-group-text">Club:</span>
-      <input type="text" class="form-control autocomplete" id="clubNameInput" placeholder="Type a club name...">
-      <button id="clubSearchBtn" type="button" class="btn btn-outline-secondary" style="display:none;">Search</button>
+
+  <div class="row g-2 mb-3">
+    <div class="col-12 col-md-7">
+      <div class="input-group autocomplete">
+        <span class="input-group-text">Club:</span>
+        <input type="text" class="form-control autocomplete" id="clubNameInput" placeholder="Type a club name...">
+        <button id="clubSearchBtn" type="button" class="btn btn-outline-secondary" style="display:none;">Search</button>
+      </div>
+      <ul id="clubMatchList" class="list-group mt-1" style="display:none; max-height:220px; overflow-y:auto;"></ul>
     </div>
-    <ul id="clubMatchList" class="list-group mb-3" style="display:none; max-height:220px; overflow-y:auto;"></ul>
-    <div class="input-group mb-3">
-      <span class="input-group-text">Year:</span>
-      <select id="yearSelect" class="form-select">
-        <option value="">All-time</option>
-      </select>
+    <div class="col-12 col-md-5">
+      <div class="input-group">
+        <span class="input-group-text">Year:</span>
+        <select id="yearSelect" class="form-select">
+          <option value="">All-time</option>
+        </select>
+      </div>
     </div>
-    <div class="col" id="buttons">
-      <button id="getDataButton" type="button" class="btn btn-outline-primary" disabled>Get Data</button>
+  </div>
+
+  <div id="recordsView" style="display:none;">
+    <div class="d-flex flex-wrap align-items-center gap-3 mb-3">
+      <div class="btn-group" role="group" aria-label="Sex">
+        <input type="radio" class="btn-check" name="sex" id="sexMen" value="men" checked>
+        <label class="btn btn-outline-primary" for="sexMen">Muškarci / Men</label>
+        <input type="radio" class="btn-check" name="sex" id="sexWomen" value="women">
+        <label class="btn btn-outline-danger" for="sexWomen">Žene / Women</label>
+      </div>
+      <ul class="nav nav-pills flex-wrap" id="categoryTabs"></ul>
+    </div>
+
+    <ul class="nav nav-tabs" id="surfaceTabs">
+      <li class="nav-item">
+        <button type="button" class="nav-link active" data-surface="outdoor">Na otvorenom / Outdoor</button>
+      </li>
+      <li class="nav-item">
+        <button type="button" class="nav-link" data-surface="indoor">Dvorana / Indoor</button>
+      </li>
+    </ul>
+    <div class="row mt-2">
+      <div class="col" id="buttons"></div>
     </div>
   </div>
 
@@ -65,45 +95,109 @@ $(function () {
   });
 });
 
-let clubCode = null;
+// has.hr's record categories, with its own labels for each sex.
+const CATEGORIES = [
+  { value: "senior", men: "Seniori", women: "Seniorke" },
+  { value: "u23", men: "Mlađi seniori (U23)", women: "Mlađe seniorke (U23)" },
+  { value: "u20", men: "Juniori (U20)", women: "Juniorke (U20)" },
+  { value: "u18", men: "Mlađi juniori (U18)", women: "Mlađe juniorke (U18)" },
+  { value: "u16", men: "Kadeti (U16)", women: "Kadetkinje (U16)" },
+  { value: "u14", men: "Mlađi kadeti (U14)", women: "Mlađe kadetkinje (U14)" },
+];
 
 const COLUMNS = [
-  {
-    label: "Discipline",
-    format: r => `${r.discipline}${r.female ? " (W)" : " (M)"}${r.indoor ? " indoor" : ""}`,
-  },
-  { field: "mark", label: "Mark" },
+  { field: "discipline", label: "Discipline" },
+  { field: "mark", label: "Result" },
+  { field: "wind", label: "Wind" },
   { field: "athlete_name", label: "Athlete" },
+  { field: "birth_year", label: "YoB" },
+  { field: "city", label: "Venue" },
   { field: "date", label: "Date" },
-  { field: "city", label: "City" },
 ];
+
+// What's on screen. All 12 tables (category x sex) of a club and year come
+// in one request (/records/all); switching tabs only re-renders.
+const state = { club: null, year: "", sex: "men", category: "senior", surface: "outdoor", tables: null };
+const loaded = new Map(); // "club|year" -> tables, for this page visit
+
+async function loadClub() {
+  if (!state.club) return;
+  const key = `${state.club}|${state.year}`;
+  if (!loaded.has(key)) {
+    $("#spinner").show();
+    try {
+      // ?v= lets the browser reuse its cached copy until the data changes.
+      const params = new URLSearchParams({ v: (await getDataVersion()) || "" });
+      if (state.year) params.set("year", state.year);
+      const res = await fetch(`${API_BASE_URL}/clubs/${state.club}/records/all?${params}`);
+      loaded.set(key, (await res.json()).tables);
+    } finally {
+      $("#spinner").hide();
+    }
+  }
+  state.tables = loaded.get(key);
+  $("#recordsView").show();
+  render();
+}
+
+function render() {
+  const bySex = Object.fromEntries(CATEGORIES.map(c => [c.value, state.tables[c.value][state.sex]]));
+
+  // Category tabs, labelled for the sex shown.
+  document.getElementById("categoryTabs").innerHTML = CATEGORIES.map(c => {
+    const active = c.value === state.category ? " active" : "";
+    return `<li class="nav-item"><button type="button" class="nav-link py-1${active}" data-category="${c.value}"
+      >${c[state.sex]}</button></li>`;
+  }).join("");
+
+  const tables = bySex[state.category];
+  for (const btn of document.querySelectorAll("#surfaceTabs .nav-link")) {
+    btn.classList.toggle("active", btn.dataset.surface === state.surface);
+  }
+
+  // ordering: false keeps has.hr's event order.
+  renderDataTable(tables[state.surface], COLUMNS, {
+    ordering: false,
+    filename: `${state.club}_records_${state.sex}_${state.category}_${state.surface}_${state.year || "all-time"}`,
+  });
+}
+
+document.getElementById("categoryTabs").addEventListener("click", e => {
+  const btn = e.target.closest("[data-category]");
+  if (!btn) return;
+  state.category = btn.dataset.category;
+  render();
+});
+document.getElementById("surfaceTabs").addEventListener("click", e => {
+  const btn = e.target.closest("[data-surface]");
+  if (!btn) return;
+  state.surface = btn.dataset.surface;
+  render();
+});
+document.querySelectorAll('input[name="sex"]').forEach(radio =>
+  radio.addEventListener("change", () => { state.sex = radio.value; render(); }));
+document.getElementById("yearSelect").addEventListener("change", e => {
+  state.year = e.target.value;
+  loadClub();
+});
 
 async function loadSeasons() {
   const seasons = await (await fetch(`${API_BASE_URL}/seasons`)).json();
-  const select = document.getElementById("yearSelect");
-  select.innerHTML = `<option value="">All-time</option>` +
+  document.getElementById("yearSelect").innerHTML = `<option value="">All-time</option>` +
     seasons.map(y => `<option value="${y}">${y}</option>`).join("");
 }
 
-async function loadRecords() {
-  if (!clubCode) return;
-  const year = document.getElementById("yearSelect").value;
-  const url = year
-    ? `${API_BASE_URL}/clubs/${clubCode}/records?year=${year}`
-    : `${API_BASE_URL}/clubs/${clubCode}/records`;
-  $("#spinner").show();
-  try {
-    const res = await fetch(url);
-    const data = await res.json();
-    renderDataTable(data.records, COLUMNS);
-  } finally {
-    $("#spinner").hide();
+Promise.all([getCachedList("clubs", `${API_BASE_URL}/clubs/list`), loadSeasons()]).then(([clubs]) => {
+  // Site locked to a single club (production: only Agram): nothing to choose.
+  if (clubs.length === 1) {
+    state.club = clubs[0].short_name;
+    const input = document.getElementById("clubNameInput");
+    input.value = clubs[0].label;
+    input.disabled = true;
+    loadClub();
+    return;
   }
-}
 
-document.getElementById("getDataButton").addEventListener("click", loadRecords);
-
-getCachedList("clubs", `${API_BASE_URL}/clubs/list`).then(clubs => {
   setupSearch({
     inputId: "clubNameInput",
     buttonId: "clubSearchBtn",
@@ -111,13 +205,11 @@ getCachedList("clubs", `${API_BASE_URL}/clubs/list`).then(clubs => {
     items: clubs,
     valueField: "short_name",
     onSelect: (item) => {
-      clubCode = item.value;
-      document.getElementById("getDataButton").disabled = false;
+      state.club = item.value;
+      loadClub();
     },
   });
 });
-
-loadSeasons();
 </script>
 <script src="../js/bootstrap.bundle.min.js"></script>
 </body>

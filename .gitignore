@@ -2,7 +2,7 @@ __pycache__/
 *.pyc
 .claude/
 *.log
-athletics_v1_backup.db
+data/athletics_v1_backup.db
 
 # Only the CURRENT season's raw scraped files are tracked -- those are the
 # only ones that ever change (has.hr's past/closed seasons are final and
@@ -12,27 +12,26 @@ athletics_v1_backup.db
 # roster info too, so it's kept alongside the current year for the same
 # reason. NOTE: bump the year below every January once has.hr opens that
 # season's files, or the new year's scrapes will stop being tracked.
-tablice_sezone/*
-!tablice_sezone/klubovi/
-!tablice_sezone/2026/
+data/tablice_sezone/*
+!data/tablice_sezone/klubovi/
+!data/tablice_sezone/2026/
 
-# The database moved to Railway Postgres (see db.py) -- these SQLite files
-# are no longer read or written by anything in the pipeline. Untracked
-# (not deleted) so a local copy sticks around as a reference/backup.
-athletics.db
-athletics_test.db
+# Local SQLite databases (see db.py) -- used for development/testing when
+# DATABASE_URL isn't set; production lives in Railway Postgres.
+data/athletics.db
+data/athletics_*.db
+data/*.db.pulling
 
 # wa_ranking.py's scrape cache also moved into Postgres (the
 # wa_ranking_cache table -- see wa_ranking.Cache), for the same reason:
 # this file kept growing every run and eventually exceeded GitHub's hard
 # 100MB-per-file limit, blocking every push outright.
-wa_ranking_cache.json
-wa_ranking_test_cache.json
+data/wa_ranking_cache.json
+data/wa_ranking_test_cache.json
 
-# wa_scoring.py / score_agr_2025.py are hard imports of build_db.py (WA-points
-# scoring during the build -- see Loader.scorer), and wa_scoring_cache.json is
-# what lets Scorer() work without the WA scoring-tables PDF itself, which
-# stays out of the repo below. AGR_2025_WA_points.csv is a standalone
-# score_agr_2025.py report, unrelated to the has.hr DB build.
-AGR_2025_WA_points.csv
+# data/wa_scoring_cache.json IS tracked: it lets pipeline/wa_scoring.py score
+# results without the WA scoring-tables PDF itself, which stays out of the repo.
 *.pdf
+
+# output of the removed one-off AGR 2025 report
+data/AGR_2025_WA_points.csv

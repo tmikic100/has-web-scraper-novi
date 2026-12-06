@@ -1,15 +1,10 @@
-// Shared DataTable wiring used by all export pages -- assumes a <table
-// id="DataTable"> already exists in #DataTableDiv, hands it to DataTables
-// for sorting + Excel export. `order` is DataTables' initial sort (default
-// [[0, 'asc']] -- its own out-of-the-box behavior, made explicit here so a
-// caller that already built rows in a deliberate order, like
-// athleteCareer.html's "most years first," can pass order=[] to keep that
-// order instead of DataTables silently re-sorting column 0 ascending on
-// load. Clicking a header still sorts interactively either way (unless
-// `ordering: false` is passed, e.g. clubStatistics.html's ranking table,
-// which should only ever be in WA-points rank order) -- this only changes
-// what's shown before the user clicks anything.
-function initDataTable(order = [[0, 'asc']], { ordering = true } = {}) {
+// Table helpers shared by every page (jQuery DataTables).
+//
+// initDataTable: turns the existing <table id="DataTable"> into a DataTable
+// with a "Download Excel" button.
+//   order     initial sort; pass [] to keep the order the rows were built in
+//   ordering  false disables header-click sorting (clubStatistics: rank order only)
+function initDataTable(order = [[0, 'asc']], { ordering = true, filename } = {}) {
   const table = $("#DataTable").DataTable({
     paging: false,
     ordering,
@@ -19,18 +14,33 @@ function initDataTable(order = [[0, 'asc']], { ordering = true } = {}) {
   });
   new $.fn.DataTable.Buttons(table, {
     buttons: [{
-      extend: "excel",
-      text: "Export Data",
+      extend: "excelHtml5",
+      text: "Download Excel",
       className: "btn btn-outline-primary btn-light",
+      filename: filename || document.title.split(" — ")[0],
+      title: "",
+      exportOptions: { format: { body: excelCell } },
     }],
   }).container().appendTo($("#buttons"));
   $(".buttons-excel").removeClass("btn-secondary");
 }
 
-// Builds a plain Bootstrap table from an array of row objects + a column
-// spec, then wires it up via initDataTable(). Used for flat (one row per
-// record) tables; see athleteCareer.html for the pivoted variant.
-function renderDataTable(rows, columns, { ordering = true } = {}) {
+// The Excel exporter's number detection reads a comma as a thousands
+// separator, so a mark like "11,42" would land in the sheet as 1142.
+// Two-decimal marks become real numbers instead (Excel then shows them in
+// the reader's locale, e.g. 11,42 in Croatian); any other comma-number is
+// kept as text via an invisible zero-width prefix.
+function excelCell(data) {
+  if (typeof data !== "string") return data;
+  const text = data.trim();
+  if (/^-?\d+,\d{2}$/.test(text)) return text.replace(",", ".");
+  if (/^-?[\d,]+$/.test(text) && text.includes(",")) return "‌" + text;
+  return data;
+}
+
+// renderDataTable: builds a table from row objects and a column spec
+// ({label, field} or {label, format(row)}), then calls initDataTable.
+function renderDataTable(rows, columns, { ordering = true, filename } = {}) {
   $("#DataTableDiv").empty();
   $(".buttons-excel").remove();
 
@@ -49,5 +59,5 @@ function renderDataTable(rows, columns, { ordering = true } = {}) {
      </table>`
   );
 
-  initDataTable(undefined, { ordering });
+  initDataTable(undefined, { ordering, filename });
 }

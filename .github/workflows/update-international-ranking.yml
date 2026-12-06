@@ -31,4 +31,4 @@ jobs:
       # discipline (slow -- the whole reason it's a separate workflow from
       # the cheap has.hr-only national ranking, run in update-db.yml).
       - name: Update world/European rankings (current season)
-        run: python wa_ranking.py --scope international
+        run: python -m pipeline.wa_ranking --scope international

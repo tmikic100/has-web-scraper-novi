@@ -1,9 +1,6 @@
-// Mirrors api.py's discipline_sort_key -- has.hr's own event program order
-// (running by distance, then walks, hurdles, steeplechase, jumps, throws,
-// combined events, relays) instead of plain alphabetical order. Shared here
-// since the career and single-year pages offer the same "sort by discipline"
-// option that club records uses by default -- see api.py for the full
-// reasoning (year-range checks, gender-split specs left unmerged, etc.).
+// has.hr's event order (running by distance, walks, hurdles, steeplechase,
+// jumps, throws, combined events, relays) instead of alphabetical. Used by
+// the athlete pages. A copy of app/api.py's discipline_sort_key: change both.
 
 const CATEGORY_RUNNING = 0, CATEGORY_WALK = 1, CATEGORY_HURDLE = 2, CATEGORY_STEEPLE = 3,
   CATEGORY_JUMP = 4, CATEGORY_THROW = 5, CATEGORY_COMBINED = 6, CATEGORY_RELAY = 7;

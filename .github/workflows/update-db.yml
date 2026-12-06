@@ -9,7 +9,7 @@ jobs:
   update:
     runs-on: ubuntu-latest
     # The database AND the WA scrape cache both live in Railway Postgres
-    # now (see db.py / wa_ranking.Cache), not committed files -- this job
+    # now (see app/db.py / pipeline/wa_ranking.Cache), not committed files -- this job
     # has nothing left to commit back to the repo, unlike when it used to
     # push an updated athletics.db + wa_ranking_cache.json every run.
     # GitHub's runners aren't on Railway's private network, so this has to
@@ -30,10 +30,10 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Scrape latest season tables
-        run: python downloader.py
+        run: python -m pipeline.downloader
 
       - name: Update database (incremental -- keeps prior weeks' results)
-        run: python build_db.py
+        run: python -m pipeline.build_db
 
       - name: Update national rankings (current season)
-        run: python wa_ranking.py --scope national
+        run: python -m pipeline.wa_ranking --scope national

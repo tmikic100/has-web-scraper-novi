@@ -76,18 +76,16 @@ let athleteId = null;
 let lastResults = null;
 let activeSurface = "outdoor"; // "outdoor" or "indoor" -- which tab is showing
 
-// Switches tabs without triggering a re-render -- used by renderGroupedTable
-// itself to fall back to Outdoor when Dvorana has nothing to show, where
-// re-rendering again would recurse.
+// Switches tabs without re-rendering (renderGroupedTable calls it to fall
+// back to Outdoor; re-rendering there would recurse).
 function setActiveSurfaceSilently(surface) {
   activeSurface = surface;
   document.getElementById("tabOutdoorBtn").classList.toggle("active", surface === "outdoor");
   document.getElementById("tabDvoranaBtn").classList.toggle("active", surface === "indoor");
 }
 
-// The 14 rank columns api.py returns on each race as its "current" (i.e.
-// last-known) flat value -- the full rank_snapshot history also comes back
-// as row.rank_history, but this page only ever shows the current value.
+// The 14 rank columns as returned per race (current value; rank_history
+// isn't used on this page).
 const RANK_FIELDS = [
   ["national_rank_senior", "National rank (senior)"],
   ["national_rank_u23", "National rank (U23)"],
@@ -105,15 +103,10 @@ const RANK_FIELDS = [
   ["europe_rank_u18", "Europe rank (U18)"],
 ];
 
-// A discipline can have several race rows across a season -- one per
-// improved mark, since build_db.py keeps every old SB around instead of
-// overwriting it (that's how progression stays visible). This groups
-// results by discipline, picks the best mark in each group as the season
-// best (SB) to show on the always-visible summary row, and stashes every
-// race for that discipline underneath as a collapsible detail list --
-// each race's own mark plus its last-known ranking, in date order, so the
-// season's progression is one click away instead of cluttering the main
-// view.
+// A discipline can have several races in a season (each improvement is kept).
+// Groups them by discipline: the best is the season best (SB) on the summary
+// row, and every race with its last-known ranks goes in a collapsible detail
+// list, in date order.
 function bestRace(races) {
   return races.reduce((best, r) => {
     if (!best) return r;
@@ -122,14 +115,8 @@ function bestRace(races) {
   }, null);
 }
 
-// Indoor/outdoor and wind-assisted/irregular-conditions marks are real
-// results, but they're not the same kind of SB as a normal outdoor mark --
-// indoor times don't count for outdoor rankings, and wind-assisted/irregular
-// marks are explicitly excluded from ranking entirely (see build_db.py's
-// exclude_from_ranking / parse_tables.CONDITION_FLAG_PHRASES). Mixing them
-// into one discipline group was hiding that distinction, including a
-// handful of genuinely invalid-looking marks from past years -- so each
-// combination gets its own group instead, labeled to make it explicit.
+// Wind-assisted / irregular marks (exclude_from_ranking) and indoor marks
+// get their own groups, labelled, instead of mixing with the normal SB.
 function raceCategoryLabel(race) {
   if (race.wind_assisted) return "vjetar";
   if (race.exclude_from_ranking) return "izvanredni uvjeti";
@@ -142,10 +129,8 @@ function groupByDiscipline(results) {
     const category = raceCategoryLabel(race);
     const key = `${race.discipline}||${race.indoor}||${category}`;
     if (!groups.has(key)) {
-      // No "- dvorana" suffix here -- indoor groups get their own section
-      // below a divider (see renderGroupedTable) instead, matching how
-      // has.hr itself just says "dvorana" vs nothing rather than labeling
-      // every row.
+      // No "dvorana" suffix: indoor groups go in their own section
+      // (renderGroupedTable), like on has.hr.
       let label = race.discipline;
       if (category) label += ` - ${category}`;
       groups.set(key, { label, baseDiscipline: race.discipline, indoor: race.indoor, races: [] });
@@ -155,11 +140,8 @@ function groupByDiscipline(results) {
   return groups;
 }
 
-// Most rank columns are NULL for most athletes (e.g. world/europe ranks only
-// ever get filled in once an athlete's mark clears the WA presence gate --
-// see wa_ranking.py's module docstring). Rather than showing 14 mostly-empty
-// columns, this scans every race this athlete/year actually has and keeps
-// only the rank fields where at least one race has a real value.
+// Show only rank columns where at least one race has a value (world/Europe
+// ranks are empty for most athletes).
 function activeRankFields(results) {
   const active = new Set();
   for (const race of results) {
@@ -174,10 +156,8 @@ function renderGroupedTable(results) {
   $("#buttons .dt-buttons").remove();
   const rankFields = activeRankFields(results);
 
-  // Always has.hr's own event program order (see discipline-order.js),
-  // matching how Club records is sorted; ties (a discipline's wind-assisted
-  // or irregular-conditions variant alongside its normal one) fall back to
-  // the label.
+  // has.hr's event order (discipline-order.js); ties (a discipline's
+  // wind-assisted group next to its normal one) by label.
   const groupEntries = [...groupByDiscipline(results).entries()].sort((a, b) => {
     const byDiscipline = disciplineCompare(a[1].baseDiscipline, b[1].baseDiscipline);
     return byDiscipline !== 0 ? byDiscipline : a[1].label.localeCompare(b[1].label);
@@ -195,12 +175,8 @@ function renderGroupedTable(results) {
 
   const theadCells = [`<th></th>`, ...summaryColumns.map(c => `<th class="text-center">${c.label}</th>`)].join("");
 
-  // One sub-section per race: a compact header with that race's own fixed
-  // facts (mark/date/city/club/WA pts), plus -- if any rank field is set for
-  // this particular race -- a single-row table of its last known ranking.
-  // No per-snapshot breakdown: rank_history exists in the API response but
-  // isn't used here at all, since the result and its latest ranking is the
-  // whole picture this view needs to show.
+  // One sub-section per race: its mark/date/city/club/WA points, plus a
+  // one-row table of its last-known ranks if it has any.
   function raceDetailHtml(race) {
     const metaParts = [
       race.date && `Date: ${race.date}`,
@@ -232,11 +208,8 @@ function renderGroupedTable(results) {
     `;
   }
 
-  // Builds the toggle+detail row pair for each group in `entries`. Stripe
-  // parity is an explicit per-row class computed here (not a CSS nth-child
-  // rule) since each group renders 2 <tr>s (a visible toggle row + a hidden
-  // detail row) -- a plain position-based CSS rule would land on the hidden
-  // one and never visibly alternate (see theme.css's .stripe-alt).
+  // Toggle row + hidden detail row per group. Stripes are set per group
+  // here (theme.css .stripe-alt): nth-child would count the hidden rows.
   function groupRowsHtml(entries) {
     let html = "";
     let i = 0;
@@ -268,12 +241,9 @@ function renderGroupedTable(results) {
     return html;
   }
 
-  // Outdoor and indoor ("Dvorana") are two tabs over the same table rather
-  // than one long table, matching has.hr's own "dvorana vs nothing" split
-  // without a per-row suffix. The Dvorana tab only shows up at all once
-  // there's something to show in it; if the previously-active tab has
-  // nothing for this athlete/year (e.g. switching years while Dvorana was
-  // selected), fall back to Outdoor.
+  // Outdoor and "Dvorana" are two tabs over the same table; the Dvorana tab
+  // only appears when there's indoor data. If the active tab is empty for
+  // this athlete/year, fall back to Outdoor.
   const outdoorEntries = groupEntries.filter(([, g]) => !g.indoor);
   const indoorEntries = groupEntries.filter(([, g]) => g.indoor);
   $("#tabDvoranaItem").toggle(indoorEntries.length > 0);

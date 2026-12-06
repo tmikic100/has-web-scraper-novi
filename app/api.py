@@ -1,75 +1,69 @@
-"""Read-only export API over the Postgres database (Railway, via db.py --
-this used to run directly against a local athletics.db SQLite file instead;
-see db.py's docstring for why/how that changed). New normalized schema.
+"""Read API over the athletics database (FastAPI), plus a small /admin area.
 
-Mirrors the four export functions from the reference C# ExportController:
-club statistics, club records, athlete career, athlete single-year.
-Run with: uvicorn api:app --reload
+Run locally:  uvicorn app.api:app --reload
+Deployed on Railway by the Dockerfile. The database is Postgres when
+DATABASE_URL is set, otherwise data/athletics.db (see app/db.py).
+ATHLETICS_SCHEMA=test_build points it at `build_db --test`'s fixture data.
 
-To point this at the synthetic test database instead of the real one (see
-build_db.py --test, which builds into a separate "test_build" Postgres
-schema rather than "public"), set ATHLETICS_SCHEMA=test_build before
-starting uvicorn, e.g.:
-  ATHLETICS_SCHEMA=test_build uvicorn api:app --reload --port 8000
+Sections, top to bottom:
+  helpers, response cache, event ordering
+  /seasons, /visibility, /athletes/list, /clubs/list   site-wide lists
+  /admin/*                                              club visibility; local testing only
+  /athletes/...                                         search, career, one season
+  /clubs/{club}/statistics                              WA-points ranking
+  /clubs/{club}/records                                 club records (has.hr rules)
+
+Every endpoint opens its own connection and closes it in `finally`.
 """
-# os: used here to read the DATABASE_URL (via db.py) and ATHLETICS_SCHEMA
-# environment variables.
+import hashlib
 import os
-# re: used by discipline_sort_key to pull the distance/weight numbers out of
-# discipline names (e.g. the "110" out of "110 m prepone").
 import re
-# defaultdict: used to group rank_snapshot rows by raceathlete_id.
-from collections import defaultdict
-# Optional[int] is a *type hint* meaning "an int, or None". Type hints don't
-# change how Python runs the code (Python doesn't enforce them at runtime by
-# default) -- they're documentation for humans and tools (editors, FastAPI
-# itself) about what a function expects/returns.
+from collections import OrderedDict, defaultdict
+from pathlib import Path
 from typing import Optional
 
-# FastAPI: the web framework that turns plain Python functions into HTTP API
-# endpoints. HTTPException lets us return proper error responses (like a 404);
-# Query lets us describe/validate URL query-string parameters.
-from fastapi import FastAPI, HTTPException, Query
-# CORS = Cross-Origin Resource Sharing -- browser security rules about which
-# websites are allowed to call this API from JavaScript. The middleware below
-# relaxes those rules so the docs/pages/*.html front-end (served from a
-# different origin/port) can fetch data from this API.
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from pydantic import BaseModel
 
-# db: this project's own Postgres connection helper (see db.py) -- wraps
-#     psycopg2 with sqlite3-style ergonomics, since this file (and
-#     build_db.py, wa_ranking.py) were all originally written directly
-#     against sqlite3 before the pipeline moved onto Railway Postgres.
-import db
+from app import auth
+from app import db
+from app.record_events import RECORD_EVENTS
 
-# build_db.py's real pipeline always writes into the "public" schema; --test
-# writes into "test_build" instead (see build_db.TEST_SCHEMA) -- this lets
-# the API point at either without any other code changing, the same role
-# ATHLETICS_DB_PATH played for picking between two separate SQLite files.
+# "public" = the real data; "test_build" = build_db.py --test's fixtures.
 ATHLETICS_SCHEMA = os.environ.get('ATHLETICS_SCHEMA', 'public')
 
-# `app` is the central FastAPI application object. Every `@app.get(...)`
-# decorator below registers one more URL route on this same app. uvicorn
-# (the web server) is told to run this specific `app` object via the
-# "api:app" string in the run command at the top of this docstring.
+# The admin area (/admin/* and the ?club= preview) only exists with
+# ADMIN_ENABLED=1, which is set for local testing and never in production.
+# Production's shown clubs are set in the database (club.is_public; see
+# wiki/operations.md).
+ADMIN_ENABLED = os.environ.get('ADMIN_ENABLED') == '1'
+
 app = FastAPI(title="Athletics Export API")
-# add_middleware wraps every request/response through the given class.
-# allow_origins=["*"] means "any website may call this API" -- fine for a
-# small public read-only data API, but you'd normally lock this down to
-# specific domains for anything that isn't purely public data.
+# Public data, so any origin may call it. POST/PATCH are only for /admin/*.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST", "PATCH"] if ADMIN_ENABLED else ["GET"],
     allow_headers=["*"],
 )
+# JSON compresses ~10x (club records: ~160 KB -> ~15 KB).
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-# A "decorator" (the `@app.get("/health")` line) is Python syntax for
-# wrapping a function with extra behavior -- here, FastAPI uses it to say
-# "when an HTTP GET request comes in for the path /health, call this
-# function and turn whatever it returns into a JSON response." You never
-# call `health()` yourself; the web framework does, per incoming request.
+def require_admin(authorization: str = Header(default=None)):
+    """FastAPI dependency: raises 401 unless the request carries a valid
+    'Authorization: Bearer <token>' header (see auth.issue_token/verify_token).
+    Used via `Depends(require_admin)` on every /admin/* route below except
+    /admin/login itself."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing or malformed Authorization header")
+    token = authorization.removeprefix("Bearer ")
+    if not auth.verify_token(token):
+        raise HTTPException(401, "invalid or expired admin token")
+
+
 @app.get("/health")
 def health():
     """Used by Railway's health check -- a real round trip to Postgres
@@ -87,15 +81,8 @@ def health():
 
 
 def get_conn():
-    """Opens a fresh connection to Postgres, scoped to ATHLETICS_SCHEMA. A
-    new connection is opened per request (see the try/finally pattern in
-    every endpoint below) rather than one shared connection, which keeps
-    requests isolated and avoids any cross-request state or threading
-    issues. dict_rows=True makes every row dict-like (row['col'], dict(row)),
-    matching this file's original sqlite3.Row-based access throughout."""
-    conn = db.connect(dict_rows=True)
-    conn.execute(f'SET search_path TO "{ATHLETICS_SCHEMA}"')
-    return conn
+    """New connection per request; rows come back as dicts."""
+    return db.connect(ATHLETICS_SCHEMA, dict_rows=True)
 
 
 def get_club_id(conn, short_name: str) -> int:
@@ -121,12 +108,66 @@ def resolve_season_year(conn, year: Optional[int]) -> Optional[int]:
     return row['id']
 
 
-# has.hr's own season-result tables list events in a fixed program order --
-# running (by distance), walks, hurdles, steeplechase, jumps, throws,
-# combined events, then relays -- rather than alphabetically. Extracted by
-# reading that order straight off a scraped page (tablice_sezone/2025/ssm25.html)
-# rather than guessing, since "100m, 1000m, 110 m prepone, 1500m, 150m, ..."
-# is what plain alphabetical sorting of discipline names looks like.
+# --- Response cache ----------------------------------------------------------
+# The data only changes when the weekly build runs (it stamps
+# build_info.data_version) or when this code is redeployed, so expensive
+# responses (club records) are kept in memory per version, and browsers may
+# cache a response fetched with ?v=<current version> for good.
+
+# Changes with every deploy that touches the API code or the record events.
+_CODE_VERSION = hashlib.sha1(
+    Path(__file__).read_bytes() + (Path(__file__).parent / "record_events.py").read_bytes()
+).hexdigest()[:8]
+_CACHE_SIZE = 256
+_cache = OrderedDict()  # key -> (version, value), least recently used first
+
+
+def data_version(conn):
+    """Current data version: the last build's stamp plus the code version."""
+    stamp = None
+    if conn.table_exists("build_info"):
+        row = conn.execute("SELECT value FROM build_info WHERE key = 'data_version'").fetchone()
+        stamp = row["value"] if row else None
+    return f"{stamp or 'unknown'}-{_CODE_VERSION}"
+
+
+def cached(key, version, compute):
+    """compute()'s result, reused until the data version changes."""
+    hit = _cache.get(key)
+    if hit and hit[0] == version:
+        _cache.move_to_end(key)
+        return hit[1]
+    value = compute()
+    _cache[key] = (version, value)
+    _cache.move_to_end(key)
+    while len(_cache) > _CACHE_SIZE:
+        _cache.popitem(last=False)
+    return value
+
+
+def browser_cacheable(response, requested_version, version):
+    """Lets the browser keep a response requested with the current version
+    (?v=...) for good: a new version means a new URL. Otherwise no caching."""
+    if requested_version == version:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-cache"
+
+
+@app.get("/version")
+def version():
+    """The current data version; the site adds it to cacheable requests."""
+    conn = get_conn()
+    try:
+        return {"version": data_version(conn)}
+    finally:
+        conn.close()
+
+
+# Event order as has.hr's season tables print it: running by distance, walks,
+# hurdles, steeplechase, jumps, throws, combined events, relays.
+# NOTE: discipline_sort_key isn't called by any endpoint right now; the site
+# sorts with its copy in docs/js/discipline-order.js. Keep the two in step.
 _CATEGORY_RUNNING, _CATEGORY_WALK, _CATEGORY_HURDLE, _CATEGORY_STEEPLE, \
     _CATEGORY_JUMP, _CATEGORY_THROW, _CATEGORY_COMBINED, _CATEGORY_RELAY = range(8)
 
@@ -215,32 +256,69 @@ def discipline_sort_key(name: str):
 @app.get("/seasons")
 def list_seasons():
     conn = get_conn()
-    # try/finally guarantees conn.close() runs even if something above it
-    # raises an exception (e.g. a malformed query) -- without this, a failed
-    # request could leak an open database connection.
     try:
         rows = conn.execute('SELECT year FROM season ORDER BY year DESC').fetchall()
-        # A list comprehension: build a new list by evaluating `row['year']`
-        # for every `row` in `rows`, equivalent to (but more concise than):
-        #   result = []
-        #   for row in rows:
-        #       result.append(row['year'])
         return [row['year'] for row in rows]
     finally:
         conn.close()
 
 
+def _all_clubs_public(conn):
+    return conn.execute("SELECT 1 FROM club WHERE is_public = false LIMIT 1").fetchone() is None
+
+
+# Optional ?club= on the list endpoints: shows the site as if it were locked
+# to that one club, for this request only -- the admin page's "Preview"
+# sets a browser cookie that docs/js/data-cache.js turns into this param.
+# Ignored unless ADMIN_ENABLED.
+PREVIEW_CLUB = Query(None, description="local testing only: preview the site as if only this club were public")
+
+
+def _shown_clubs_condition(conn, club):
+    """SQL condition (on table alias c) + params for the clubs the site
+    shows: club.is_public, or just `club` when previewing (testing only)."""
+    if club and ADMIN_ENABLED:
+        return "c.id = ?", (get_club_id(conn, club),)
+    return "c.is_public = true", ()
+
+
+@app.get("/visibility")
+def visibility(club: Optional[str] = PREVIEW_CLUB):
+    """A short fingerprint of which clubs are shown. The site's cached
+    athlete/club lists (docs/js/data-cache.js) refetch when it changes, so
+    an admin switch or preview shows up immediately instead of after the
+    24h cache."""
+    conn = get_conn()
+    try:
+        condition, params = _shown_clubs_condition(conn, club)
+        ids = [row["id"] for row in conn.execute(
+            f"SELECT c.id FROM club c WHERE {condition} ORDER BY c.id", params
+        ).fetchall()]
+        return {"version": hashlib.sha1(",".join(map(str, ids)).encode()).hexdigest()[:12]}
+    finally:
+        conn.close()
+
+
 @app.get("/athletes/list")
-def list_athletes():
+def list_athletes(club: Optional[str] = PREVIEW_CLUB):
     """Full id/label list for client-side autocomplete (fetched once, filtered
     in the browser) rather than a live per-keystroke search endpoint."""
     conn = get_conn()
     try:
-        rows = conn.execute('SELECT id, name, birth_year FROM athlete ORDER BY name').fetchall()
-        # A list comprehension whose body is a dict literal -- for each row,
-        # build a small {"id":..., "name":..., "label":...} dict. The
-        # ternary expression (`A if condition else B`) picks between two
-        # label formats depending on whether birth_year is known.
+        if not club and _all_clubs_public(conn):
+            rows = conn.execute('SELECT id, name, birth_year FROM athlete ORDER BY name').fetchall()
+        else:
+            # Locked to specific club(s): only athletes who were in one of
+            # them in at least one season.
+            condition, params = _shown_clubs_condition(conn, club)
+            rows = conn.execute(f"""
+                SELECT a.id, a.name, a.birth_year FROM athlete a
+                WHERE EXISTS (
+                    SELECT 1 FROM clubathlete ca JOIN club c ON c.id = ca.club_id
+                    WHERE ca.athlete_id = a.id AND {condition}
+                )
+                ORDER BY a.name
+            """, params).fetchall()
         return [
             {
                 "id": row["id"],
@@ -254,12 +332,20 @@ def list_athletes():
 
 
 @app.get("/clubs/list")
-def list_clubs():
-    """Full club list for client-side autocomplete, same rationale as /athletes/list."""
+def list_clubs(club: Optional[str] = PREVIEW_CLUB):
+    """Full club list for client-side autocomplete, same rationale as /athletes/list.
+    Only clubs an admin has left is_public=true show up here -- a club set to
+    private still works fine for every other endpoint (statistics/records
+    stay queryable by short_name), it just won't appear in this searchable
+    list, so it's hidden from casual browsing rather than hidden from the
+    data layer."""
     conn = get_conn()
     try:
+        condition, params = _shown_clubs_condition(conn, club)
         rows = conn.execute(
-            "SELECT short_name, name, city FROM club WHERE short_name != 'IND' ORDER BY name"
+            f"SELECT c.short_name, c.name, c.city FROM club c "
+            f"WHERE c.short_name != 'IND' AND {condition} ORDER BY c.name",
+            params,
         ).fetchall()
         return [
             {
@@ -273,20 +359,97 @@ def list_clubs():
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Admin (local testing only): one password-protected account (auth.py) that
+# switches which clubs are public. These routes are only added to the app
+# when ADMIN_ENABLED (see the include_router call after them).
+# ---------------------------------------------------------------------------
+
+admin = APIRouter(prefix="/admin")
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class VisibilityRequest(BaseModel):
+    is_public: bool
+
+
+@admin.post("/login")
+def admin_login(body: LoginRequest):
+    """Checks the submitted password against ADMIN_PASSWORD_SALT/HASH (see
+    auth.py) and, if correct, returns a signed token good for a week. The
+    frontend stores this and sends it back as 'Authorization: Bearer <token>'
+    on every other /admin/* call."""
+    if not auth.verify_password(body.password):
+        raise HTTPException(401, "wrong password")
+    return {"token": auth.issue_token()}
+
+
+@admin.get("/clubs")
+def admin_list_clubs(_: None = Depends(require_admin)):
+    """Every club (including ones already hidden from the public list),
+    with its current is_public flag -- what the admin page's toggle list is
+    built from."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT short_name, name, city, is_public FROM club WHERE short_name != 'IND' ORDER BY name"
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+@admin.patch("/clubs/{short_name}/visibility")
+def admin_set_club_visibility(short_name: str, body: VisibilityRequest, _: None = Depends(require_admin)):
+    """Flips one club's is_public flag -- see /clubs/list's docstring for
+    what this does (and doesn't) hide."""
+    conn = get_conn()
+    try:
+        club_id = get_club_id(conn, short_name)
+        conn.execute("UPDATE club SET is_public = ? WHERE id = ?", (body.is_public, club_id))
+        conn.commit()
+        return {"short_name": short_name, "is_public": body.is_public}
+    finally:
+        conn.close()
+
+
+@admin.post("/clubs/show-all")
+def admin_show_all_clubs(_: None = Depends(require_admin)):
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE club SET is_public = ?", (True,))
+        conn.commit()
+        return {"public": "all"}
+    finally:
+        conn.close()
+
+
+@admin.post("/clubs/{short_name}/show-only")
+def admin_show_only_club(short_name: str, _: None = Depends(require_admin)):
+    """Makes `short_name` the only club in the public list."""
+    conn = get_conn()
+    try:
+        club_id = get_club_id(conn, short_name)
+        conn.execute("UPDATE club SET is_public = (id = ?)", (club_id,))
+        conn.commit()
+        return {"public": [short_name]}
+    finally:
+        conn.close()
+
+
+if ADMIN_ENABLED:
+    app.include_router(admin)
+
+
 @app.get("/athletes/search")
 def search_athletes(name: str, exact: bool = False):
     """Resolve a name to athlete id(s) — matches current name or any past alias."""
-    # FastAPI reads a function's parameters (name: str, exact: bool = False)
-    # to figure out what URL query parameters this endpoint accepts, e.g.
-    # /athletes/search?name=Farkas&exact=true -- and automatically converts
-    # the raw text from the URL into the right Python types.
     conn = get_conn()
     try:
         if exact:
-            # LEFT JOIN keeps every athlete row even if they have zero
-            # matching athlete_alias rows (an inner JOIN would drop them).
-            # DISTINCT avoids returning the same athlete twice if both their
-            # current name AND an alias happen to match.
+            # Current name or any former name (athlete_alias).
             rows = conn.execute("""
                 SELECT DISTINCT a.id, a.name, a.female, a.birth_year, a.birthday
                 FROM athlete a
@@ -294,8 +457,6 @@ def search_athletes(name: str, exact: bool = False):
                 WHERE a.name = ? OR al.name_variant = ?
             """, (name, name)).fetchall()
         else:
-            # SQL's LIKE with '%' wildcards on both sides does a substring
-            # match, e.g. '%far%' matches "Farkaš" anywhere in the name.
             like = f'%{name}%'
             rows = conn.execute("""
                 SELECT DISTINCT a.id, a.name, a.female, a.birth_year, a.birthday
@@ -303,29 +464,17 @@ def search_athletes(name: str, exact: bool = False):
                 LEFT JOIN athlete_alias al ON al.athlete_id = a.id
                 WHERE a.name LIKE ? OR al.name_variant LIKE ?
             """, (like, like)).fetchall()
-        # dict(r) converts a sqlite3.Row into a plain dict -- FastAPI knows
-        # how to turn plain dicts (and lists of them) into a JSON response
-        # automatically, so this is the "hand it off to the framework" step.
         return [dict(r) for r in rows]
     finally:
         conn.close()
 
 
 def _rank_history(conn, raceathlete_ids):
-    """Every rank_snapshot row (one per past wa_ranking.py / --test-week run)
-    for the given raceathlete ids, grouped by raceathlete_id -- this is the
-    "rank changed over time, even though this specific race's own mark never
-    did" history described in wa_ranking.py's module docstring. Returns
-    {raceathlete_id: [snapshot dict, ...]}, each list ordered oldest-first
-    (real runs by scrape_date, test runs by scrape_week -- a given
-    raceathlete only ever has one kind or the other, never both, since a DB
-    is either being fed by real wa_ranking.py runs or --test ones)."""
+    """rank_snapshot rows (one per wa_ranking run) for these raceathletes:
+    {raceathlete_id: [snapshot, ...]}, oldest first. Shows how a result's
+    rank moved over the season even though the mark itself never changed."""
     if not raceathlete_ids:
         return {}
-    # "?" placeholders can't directly represent "one per item in a list" --
-    # this builds "?,?,?" with one "?" per id, then passes the ids
-    # themselves as the parameter list, so sqlite3 still does safe
-    # parameter binding (not string-pasting the ids into the SQL).
     placeholders = ','.join('?' * len(raceathlete_ids))
     rows = conn.execute(f"""
         SELECT raceathlete_id, scrape_date, scrape_week,
@@ -346,10 +495,8 @@ def _rank_history(conn, raceathlete_ids):
 
 
 def _career_rows(conn, athlete_id: int, season_id: Optional[int] = None):
-    """Shared query behind both /career (every season) and /{year} (one
-    season) -- season_id=None means "no season filter", used by the career
-    endpoint below. A leading underscore marks this as an internal helper,
-    not one of the API's own routes (notice it has no @app.get decorator)."""
+    """Rows for an athlete's results page: every season, or one season when
+    season_id is given. Each row carries its rank_history."""
     query = """
         SELECT ra.id AS raceathlete_id,
                s.year, d.name AS discipline, d.indoor, d.higher_is_better, r.mark, r.mark_value,
@@ -368,10 +515,6 @@ def _career_rows(conn, athlete_id: int, season_id: Optional[int] = None):
         LEFT JOIN club c ON c.id = ca.club_id
         WHERE ra.athlete_id = ?
     """
-    # Building the SQL and its parameter list up incrementally: start with
-    # the base query/params, then conditionally append more of each. Using
-    # `?` placeholders (rather than pasting season_id straight into the
-    # string) avoids SQL injection and lets sqlite3 handle quoting safely.
     params = [athlete_id]
     if season_id is not None:
         query += " AND r.season_id = ?"
@@ -381,20 +524,12 @@ def _career_rows(conn, athlete_id: int, season_id: Optional[int] = None):
 
     history_by_raceathlete = _rank_history(conn, [r['raceathlete_id'] for r in results])
     for r in results:
-        # r.pop(...) both reads raceathlete_id (to look up its history) and
-        # removes it from the row in one step -- it was only ever needed
-        # internally here, not part of the public response shape.
         r['rank_history'] = history_by_raceathlete.get(r.pop('raceathlete_id'), [])
     return results
 
 
 @app.get("/athletes/{athlete_id}/career")
 def get_athlete_career(athlete_id: int):
-    # `{athlete_id}` in the route path above is a "path parameter" -- FastAPI
-    # extracts whatever's in that URL segment (e.g. /athletes/42/career) and
-    # passes it in as the `athlete_id` argument, converted to int per the
-    # type hint (a non-numeric value there would automatically produce a
-    # 422 error response, without any code here needing to check for it).
     conn = get_conn()
     try:
         athlete = conn.execute('SELECT * FROM athlete WHERE id = ?', (athlete_id,)).fetchone()
@@ -419,19 +554,10 @@ def get_athlete_single_year(athlete_id: int, year: int):
 
 
 def _individual_best_scores(conn, club_id, season_id):
-    """One row per (athlete, discipline) -- that athlete's best-scoring individual
-    result for the club/season. Generalizes score_agr_2025.py's per-athlete-per-
-    discipline dedup (previously hardcoded to club AGR / year 2025) to any
-    club/year. discipline_id already encodes indoor vs outdoor (see the
-    `UNIQUE(name, female, indoor)` schema constraint), so grouping on it alone
-    reproduces that script's (discipline, indoor) split for free. Relays are
-    excluded (`r.info IS NULL` -- only relay races have team-name info set, see
-    build_db.py's load_row); see _relay_best_scores for those. Relies on
-    race.wa_points already being computed at build time
-    (Loader.maybe_populate_wapoint / Scorer.score), so no WA-column mapping
-    needs to be re-derived here -- unscored (non-"standard") disciplines are
-    naturally excluded since their wa_points is NULL.
-    """
+    """Each athlete's best-scoring individual result per discipline for this
+    club and season. Only results with WA points (scored at build time)
+    count; relays (r.info IS NOT NULL) are handled by _relay_best_scores.
+    Indoor and outdoor are separate disciplines, so they rank separately."""
     rows = conn.execute("""
         SELECT ra.athlete_id, a.name AS athlete_name, d.id AS discipline_id,
                d.name AS discipline, d.indoor, r.mark, r.mark_value, r.date,
@@ -445,11 +571,7 @@ def _individual_best_scores(conn, club_id, season_id):
           AND r.info IS NULL AND r.wa_points IS NOT NULL
     """, (club_id, season_id)).fetchall()
 
-    # Plain Python loop (rather than SQL's own GROUP BY/MAX) to keep the
-    # *entire* winning row (mark, date, city, ...) per (athlete, discipline),
-    # not just the winning points number -- SQL aggregate functions like
-    # MAX() only give you the single aggregated value, not the whole row it
-    # came from, without a more awkward query.
+    # Keep the whole best row per (athlete, discipline), not just its points.
     best = {}
     for row in rows:
         key = (row['athlete_id'], row['discipline_id'])
@@ -460,21 +582,10 @@ def _individual_best_scores(conn, club_id, season_id):
 
 
 def _relay_best_scores(conn, club_id, season_id):
-    """One row per discipline -- this club's best-scoring relay result for
-    the season (e.g. its fastest 4x100m), with every leg runner's name
-    combined into one 'athlete_name' field instead of a single athlete_id:
-    a relay result belongs to the whole team, not one athlete, the same way
-    club records' racecord listing treats it. A relay race already only
-    reaches this query via a leg runner who's on this club's roster that
-    season (the clubathlete join, same mechanism _individual_best_scores
-    uses) -- the other legs don't need to be club members too.
-
-    r.is_club_team = 1 excludes national/representative-team relays (e.g.
-    "REPREZENTACIJA HRVATSKE", given its own "... - ne klubska" discipline
-    by build_db.get_discipline_id) -- unlike club records, where those are
-    shown as a clearly separate line for visibility, a club's own ranking
-    shouldn't credit it with a result that wasn't run representing the
-    club."""
+    """The club's best-scoring relay per discipline this season, with all
+    runners' names in athlete_name. A relay counts when any of its runners
+    was on the club's roster that season. National-team relays
+    (is_club_team = 0) are left out: they weren't run for the club."""
     rows = conn.execute("""
         SELECT DISTINCT r.id AS race_id, d.id AS discipline_id, d.name AS discipline,
                d.indoor, r.mark, r.mark_value, r.date, r.city, r.wa_points
@@ -509,12 +620,8 @@ def _relay_best_scores(conn, club_id, season_id):
 
 
 def _assign_competition_ranks(rows):
-    """Sorts by WA points descending and assigns "standard competition
-    ranking" numbers: ties share the same rank, and the next distinct score
-    resumes at its true position (1, 2, 2, 4, ...) rather than a dense
-    sequence (1, 2, 2, 3, ...). Shared between individual and relay results
-    so a club's best performances -- whichever kind -- rank together in one
-    list."""
+    """Sorts by WA points and numbers them with ties sharing a rank
+    (1, 2, 2, 4, ...)."""
     ranked = sorted(rows, key=lambda r: -r['wa_points'])
     prev_points, rank = None, 0
     for i, r in enumerate(ranked, 1):
@@ -526,98 +633,341 @@ def _assign_competition_ranks(rows):
 
 
 @app.get("/clubs/{short_name}/statistics")
-def get_club_statistics(short_name: str, year: int = Query(..., description="season year")):
-    """A scored ranking list for a club in one season -- the club's best
-    individual result per discipline plus its best relay result per
-    discipline (see _individual_best_scores / _relay_best_scores for why WA
-    points aren't just summed/averaged over every raceathlete row), ranked
-    together by WA points."""
-    # `Query(..., description=...)` marks `year` as a REQUIRED query-string
-    # parameter (the `...` -- Python's "Ellipsis" object -- means "no
-    # default, this must be supplied") and attaches a description that shows
-    # up in FastAPI's auto-generated /docs page.
+def get_club_statistics(short_name: str, response: Response,
+                        year: int = Query(..., description="season year"),
+                        v: Optional[str] = Query(None, description="data version from /version")):
+    """The club's best individual result per discipline plus its best relay
+    per discipline, ranked together by WA points. Cached per data version
+    (see "Response cache")."""
     conn = get_conn()
     try:
         club_id = get_club_id(conn, short_name)
         season_id = resolve_season_year(conn, year)
+        version = data_version(conn)
 
-        individual = _individual_best_scores(conn, club_id, season_id)
-        relay = _relay_best_scores(conn, club_id, season_id)
-        ranking = _assign_competition_ranks(individual + relay)
-        points = [r['wa_points'] for r in ranking]
+        def compute():
+            individual = _individual_best_scores(conn, club_id, season_id)
+            relay = _relay_best_scores(conn, club_id, season_id)
+            ranking = _assign_competition_ranks(individual + relay)
+            return {
+                "club": short_name,
+                "year": year,
+                "wa_points_total": sum(r['wa_points'] for r in ranking),
+                "ranking": ranking,
+            }
 
-        return {
-            "club": short_name,
-            "year": year,
-            "wa_points_total": sum(points),
-            "ranking": ranking,
-        }
+        result = cached(("statistics", club_id, year), version, compute)
+        browser_cacheable(response, v, version)
+        return result
+    finally:
+        conn.close()
+
+
+# Club records: see wiki/club-records.md for the rules in one place.
+#
+# Age range (season year minus birth year) for each has.hr record category.
+# U20 and younger nest (a U16 mark also counts for U18 and U20); U23 is
+# ages 20-22 only, matching every U23 holder on has.hr.
+RECORD_CATEGORY_AGES = {
+    "senior": (None, None),
+    "u23": (20, 22),
+    "u20": (None, 19),
+    "u18": (None, 17),
+    "u16": (None, 15),
+    "u14": (None, 13),
+}
+
+# Results in has.hr's season tables that its record lists don't accept
+# (found with tools/check_records.py). They stay in rankings but never count
+# as a record. Key: (date, mark, athlete surname).
+RECORD_NOT_ACCEPTED = {
+    ("2016-12-17", "2,09", "MRČIĆ"),      # U18 indoor high jump; has.hr: 2,06
+    ("2015-12-29", "4,81", "PREKL"),      # U18 indoor pole vault; has.hr: 4,80
+    ("2016-05-15", "6564", "ŠIROKI"),     # U20 decathlon (senior implements)
+    ("2015-05-16", "67,70", "ZEMUNIK"),   # U20 javelin
+    ("2013-10-13", "4157", "ČUKMAN"),     # U16 hexathlon
+    ("2003-02-16", "8,10", "ERGOTIĆ"),    # senior indoor long jump; has.hr: 8,08
+    ("2026-11-08", "35:33", "DELIĆ"),     # U20 10 km road; has.hr: 35:37
+}
+
+
+def _record_accepted(row):
+    surname = (row["athlete_name"] or "").split()[-1:] or [""]
+    return (str(row["date"]), row["mark"], surname[0].upper()) not in RECORD_NOT_ACCEPTED
+
+
+# Relays before 2009 have no runners (so no birth years). They fit a category
+# when one of these age-group tables lists them (race.age_groups): a relay in
+# the U16 table only has U16 runners, so it also counts for U18 and U20.
+# None = any table (senior).
+RECORD_CATEGORY_LISTINGS = {
+    "senior": None,
+    "u23": {"ms"},
+    "u20": {"jj", "mj", "dd", "md"},
+    "u18": {"mj", "dd", "md"},
+    "u16": {"dd", "md"},
+    "u14": {"md"},
+}
+
+
+# has.hr keeps a hand time (one decimal) for events up to 400 m on its own
+# line under the event rather than comparing it with electronic times
+# (e.g. Melnjak's U18 400 m: 46,63 and 46,1 by hand). We do the same; the
+# hand line is only shown when it's faster than the electronic record.
+# Longer events timed to a tenth are ordinary records.
+HAND_TIME_RE = re.compile(r"[\d:]*\d,\d")
+SHORT_EVENT_RE = re.compile(r"^(?:(\d+) x )?(\d+) m\b")
+
+
+def _second_line(label, row):
+    """None for the event's main record, or "ručno" for a hand time that
+    goes on its own line."""
+    if row["higher_is_better"]:
+        return None
+    distance = SHORT_EVENT_RE.match(label)
+    if distance and HAND_TIME_RE.fullmatch((row["mark"] or "").strip()) \
+            and int(distance[1] or 1) * int(distance[2]) <= 400:
+        return "ručno"
+    return None
+
+
+def _fits_category(season_year, birth_years, ages):
+    youngest, oldest = ages
+    if youngest is None and oldest is None:
+        return True
+    return all(
+        b is not None
+        and (youngest is None or season_year - b >= youngest)
+        and (oldest is None or season_year - b <= oldest)
+        for b in birth_years
+    )
+
+
+@app.get("/clubs/{short_name}/records/all")
+def get_all_club_records(short_name: str, response: Response, year: Optional[int] = None,
+                         v: Optional[str] = Query(None, description="data version from /version")):
+    """Every record table of a club in one response, for the records page:
+    tables[category][men|women][outdoor|indoor] = [record, ...].
+    Same rules as get_club_records. Cached per data version (see "Response cache");
+    when `v` matches the current version the browser may cache it too."""
+    conn = get_conn()
+    try:
+        club_id = get_club_id(conn, short_name)
+        season_id = resolve_season_year(conn, year) if year is not None else None
+        version = data_version(conn)
+        tables = cached(("records", club_id, year), version,
+                        lambda: _compute_all_records(conn, club_id=club_id, season_id=season_id))
+        browser_cacheable(response, v, version)
+        return {"club": short_name, "year": year, "version": version, "tables": tables}
     finally:
         conn.close()
 
 
 @app.get("/clubs/{short_name}/records")
-def get_club_records(short_name: str, year: Optional[int] = None):
-    """Best mark per discipline+gender for athletes on this club's roster.
+def get_club_records(
+    short_name: str,
+    year: Optional[int] = None,
+    female: Optional[bool] = Query(None, description="true = women's records, false = men's; omit for both"),
+    category: str = Query("senior", description="senior, u23, u20, u18, u16 or u14 (as on has.hr)"),
+):
+    """Club records the way has.hr lists national records: the best legal
+    mark by someone on the club's roster, for each event in has.hr's record
+    list for that sex and category (app/record_events.py, in has.hr's order).
 
-    If `year` is omitted, considers every season the athlete was on the
-    club's roster (all-time record); otherwise scoped to that one season.
-    National/representative-team relay races (race.is_club_team = 0) get
-    their own "... - ne klubska" discipline (see build_db.get_discipline_id),
-    so they show up here as a clearly separate record rather than either
-    being excluded or conflating with the club's own relay result.
+    - year omitted: all-time; otherwise that season only.
+    - Wind-assisted / irregular marks (exclude_from_ranking) don't count.
+    - Ties: the earlier mark keeps the record.
+    - Hand times up to 400 m get their own "(ručno)" line (_second_line).
+    - Relays: fit a category if all runners do, or if that category's
+      tables list the relay (pre-2009 relays have no runners). National-team
+      relays never count.
     """
-    # `year: Optional[int] = None` makes this an OPTIONAL query parameter --
-    # unlike /statistics above, calling this endpoint with no ?year=... at
-    # all is valid and simply leaves `year` as None.
+    if category not in RECORD_CATEGORY_AGES:
+        raise HTTPException(400, f"category must be one of: {', '.join(RECORD_CATEGORY_AGES)}")
+
     conn = get_conn()
     try:
         club_id = get_club_id(conn, short_name)
         season_id = resolve_season_year(conn, year) if year is not None else None
-
-        query = """
-            SELECT d.id AS discipline_id, d.name AS discipline, d.indoor, d.female,
-                   d.higher_is_better, r.mark, r.mark_value, r.date, r.city,
-                   a.id AS athlete_id, a.name AS athlete_name, s.year
-            FROM clubathlete ca
-            JOIN raceathlete ra ON ra.athlete_id = ca.athlete_id
-            JOIN race r ON r.id = ra.race_id AND r.season_id = ca.season_id
-            JOIN discipline d ON d.id = r.discipline_id
-            JOIN athlete a ON a.id = ra.athlete_id
-            JOIN season s ON s.id = r.season_id
-            WHERE ca.club_id = ? AND r.mark_value IS NOT NULL
-        """
-        params = [club_id]
-        if season_id is not None:
-            query += " AND ca.season_id = ?"
-            params.append(season_id)
-
-        rows = conn.execute(query, params).fetchall()
-
-        best = {}
-        for row in rows:
-            key = (row['discipline_id'], row['female'])
-            current = best.get(key)
-            if current is None:
-                best[key] = row
-                continue
-            # Which mark counts as "better" depends on the event: for
-            # times, lower is better; for distance/height, higher is
-            # better -- d.higher_is_better (computed once at build time)
-            # tells us which comparison direction to use here.
-            better = (row['mark_value'] > current['mark_value']) if row['higher_is_better'] \
-                else (row['mark_value'] < current['mark_value'])
-            if better:
-                best[key] = row
-
-        # Sort by a tuple key: primary sort on `indoor` (False/0 sorts
-        # before True/1, so outdoor records list first), secondary sort by
-        # discipline_sort_key -- has.hr's own event program order -- for
-        # ties on that first key.
-        records = sorted(
-            (dict(row) for row in best.values()),
-            key=lambda r: (r['indoor'], discipline_sort_key(r['discipline'])),
-        )
-        return {"club": short_name, "year": year, "records": records}
+        records = _compute_records(conn, club_id=club_id, season_id=season_id, female=female,
+                                   category=category)
+        return {"club": short_name, "year": year, "female": female, "category": category, "records": records}
     finally:
         conn.close()
+
+
+
+def _compute_records(conn, club_id=None, season_id=None, female=None, category="senior"):
+    """Best legal mark per has.hr record event (rules: get_club_records).
+    club_id=None runs over the whole database, i.e. national records as far
+    as our data goes (used by tools/check_records.py)."""
+    return _pick_records(_record_candidates(conn, club_id, season_id, female), category, female)
+
+
+def _compute_all_records(conn, club_id=None, season_id=None):
+    """All categories, both sexes, split outdoor/indoor, from one set of
+    queries: {category: {"men"|"women": {"outdoor"|"indoor": [record, ...]}}}."""
+    candidates = _record_candidates(conn, club_id, season_id, None)
+    tables = {}
+    for category in RECORD_CATEGORY_AGES:
+        split = {sex: {"outdoor": [], "indoor": []} for sex in ("men", "women")}
+        for record in _pick_records(candidates, category, None):
+            split["women" if record["female"] else "men"]["indoor" if record["indoor"] else "outdoor"].append(record)
+        tables[category] = split
+    return tables
+
+
+def _record_candidates(conn, club_id, season_id, female):
+    """Every legal result that could be a record (limited to the club's
+    roster that season when club_id is given), as dicts. Relays carry their
+    runners' names in athlete_name (or the team name before 2009) and their
+    birth years in leg_birth_years."""
+    # A relay appears once per runner; DISTINCT collapses those because relay
+    # rows don't select athlete columns.
+    roster_join = ""
+    filters = "r.mark_value IS NOT NULL AND r.exclude_from_ranking = 0 AND r.is_club_team = 1"
+    params = []
+    filter_params = []
+    if club_id is not None:
+        roster_join = ("JOIN clubathlete ca ON ca.athlete_id = ra.athlete_id "
+                       "AND ca.season_id = r.season_id AND ca.club_id = ?")
+        params.append(club_id)
+    if season_id is not None:
+        filters += " AND r.season_id = ?"
+        filter_params.append(season_id)
+    if female is not None:
+        filters += " AND (d.female = ? OR d.name LIKE '%(mix)%')"
+        filter_params.append(int(female))
+    params += filter_params
+
+    rows = conn.execute(f"""
+        SELECT DISTINCT r.id AS race_id, d.id AS discipline_id, d.name AS discipline,
+               d.indoor, d.female, d.higher_is_better, r.info, r.mark, r.mark_value,
+               r.wind, r.date, r.city, r.age_groups, s.year,
+               CASE WHEN r.info IS NULL THEN a.id END AS athlete_id,
+               CASE WHEN r.info IS NULL THEN a.name END AS athlete_name,
+               CASE WHEN r.info IS NULL THEN a.birth_year END AS birth_year
+        FROM raceathlete ra
+        JOIN race r ON r.id = ra.race_id
+        {roster_join}
+        JOIN discipline d ON d.id = r.discipline_id
+        JOIN athlete a ON a.id = ra.athlete_id
+        JOIN season s ON s.id = r.season_id
+        WHERE {filters}
+    """, params).fetchall()
+
+    # Pre-2009 relays without runners: the club comes from the team name
+    # (race.club_id), the category from race.age_groups.
+    club_filter = ""
+    runnerless_params = list(filter_params)
+    if club_id is not None:
+        club_filter = " AND r.club_id = ?"
+        runnerless_params.append(club_id)
+    rows += conn.execute(f"""
+        SELECT r.id AS race_id, d.id AS discipline_id, d.name AS discipline,
+               d.indoor, d.female, d.higher_is_better, r.info, r.mark, r.mark_value,
+               r.wind, r.date, r.city, r.age_groups, s.year,
+               NULL AS athlete_id, NULL AS athlete_name, NULL AS birth_year
+        FROM race r
+        JOIN discipline d ON d.id = r.discipline_id
+        JOIN season s ON s.id = r.season_id
+        WHERE {filters} AND r.info IS NOT NULL{club_filter}
+          AND NOT EXISTS (SELECT 1 FROM raceathlete ra WHERE ra.race_id = r.id)
+    """, runnerless_params).fetchall()
+
+    # All runners of every relay above, in one query.
+    legs = defaultdict(list)
+    for leg in conn.execute(f"""
+        SELECT ra.race_id, a.name, a.birth_year
+        FROM raceathlete ra JOIN athlete a ON a.id = ra.athlete_id
+        WHERE ra.race_id IN (
+            SELECT r.id FROM raceathlete ra
+            JOIN race r ON r.id = ra.race_id
+            {roster_join}
+            JOIN discipline d ON d.id = r.discipline_id
+            WHERE {filters} AND r.info IS NOT NULL
+        )
+        ORDER BY a.name
+    """, params).fetchall():
+        legs[leg["race_id"]].append(leg)
+
+    candidates = []
+    for row in rows:
+        row = dict(row)
+        if row["info"] is None:
+            if not _record_accepted(row):
+                continue
+        else:
+            race_legs = legs[row["race_id"]]
+            row["leg_birth_years"] = [leg["birth_year"] for leg in race_legs]
+            # No runners listed: show the team ("MLADOST, ZAGREB").
+            row["athlete_name"] = ", ".join(leg["name"] for leg in race_legs) or row["info"]
+        candidates.append(row)
+    return candidates
+
+
+def _pick_records(candidates, category, female):
+    """The record lines of one category (female=None: both sexes) from
+    _record_candidates' rows, sorted: outdoor first, then indoor; within each,
+    has.hr's event order, a hand-timed line right after the electronic one."""
+    ages = RECORD_CATEGORY_AGES[category]
+    listings = RECORD_CATEGORY_LISTINGS[category]
+
+    # Which of our disciplines each has.hr record event covers:
+    # (our name, stored female flag, indoor) -> [(female, indoor, position, has.hr name)].
+    # Mixed relays are stored as men's disciplines but appear in both lists.
+    events = defaultdict(list)
+    for sex in ([female] if female is not None else [False, True]):
+        for indoor in (False, True):
+            for position, (label, names) in enumerate(RECORD_EVENTS.get((category, sex, indoor), [])):
+                for name in names:
+                    stored_female = False if "(mix)" in name else sex
+                    events[(name, stored_female, indoor)].append((sex, indoor, position, label))
+
+    best = {}
+    for row in candidates:
+        targets = events.get((row["discipline"], bool(row["female"]), bool(row["indoor"])))
+        if not targets:
+            continue  # not an event this category keeps records in
+        if row["info"] is not None:
+            birth_years = row["leg_birth_years"]
+            # A relay listed in an age group's table belongs to that group,
+            # even if the runners' birth years we have disagree or are missing.
+            listed = set((row["age_groups"] or "").split(","))
+            listed_here = listings is None or bool(listed & listings)
+            ages_fit = (bool(birth_years) and None not in birth_years
+                        and _fits_category(row["year"], birth_years, ages))
+            if not (listed_here or ages_fit):
+                continue
+        elif not _fits_category(row["year"], [row["birth_year"]], ages):
+            continue
+
+        for target in targets:
+            target = (*target, _second_line(target[3], row))
+            current = best.get(target)
+            if current is None:
+                best[target] = row
+                continue
+            value, current_value = row["mark_value"], current["mark_value"]
+            if abs(value - current_value) < 1e-9:
+                better = str(row["date"] or "9999") < str(current["date"] or "9999")
+            elif row["higher_is_better"]:
+                better = value > current_value
+            else:
+                better = value < current_value
+            if better:
+                best[target] = row
+
+    records = []
+    for (sex, indoor, position, label, line), row in sorted(best.items(), key=lambda item: (
+            item[0][1], item[0][0], item[0][2], item[0][4] or "")):
+        main = best.get((sex, indoor, position, label, None))
+        if line and main is not None and main["mark_value"] <= row["mark_value"]:
+            continue
+        record = {k: v for k, v in row.items()
+                  if k not in ("race_id", "info", "higher_is_better", "age_groups", "leg_birth_years")}
+        if row["info"] is not None:
+            record["birth_year"] = None
+        record.update(discipline=f"{label} ({line})" if line else label, female=sex, indoor=indoor)
+        records.append(record)
+    return records

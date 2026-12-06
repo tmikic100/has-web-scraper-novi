@@ -79,13 +79,13 @@ $(function () {
 });
 
 let athleteId = null;
+let athleteName = "";
 let athleteResults = [];
 let sortMode = "discipline"; // "discipline" (has.hr program order, default) or "practiced" (most years first)
 let activeSurface = "outdoor"; // "outdoor" or "indoor" -- which tab is showing
 
-// Switches tabs without triggering a re-render -- used by renderProgressionTable
-// itself to fall back to Outdoor when Dvorana has nothing to show, where
-// re-rendering again would recurse.
+// Switches tabs without re-rendering (renderProgressionTable calls it to fall
+// back to Outdoor; re-rendering there would recurse).
 function setActiveSurfaceSilently(surface) {
   activeSurface = surface;
   document.getElementById("tabOutdoorBtn").classList.toggle("active", surface === "outdoor");
@@ -99,6 +99,7 @@ async function loadCareer() {
     const res = await fetch(`${API_BASE_URL}/athletes/${athleteId}/career`);
     const data = await res.json();
     athleteResults = data.results;
+    athleteName = data.athlete.name;
     $("#resultArea").show();
     renderProgressionTable(athleteResults);
   } finally {
@@ -106,11 +107,8 @@ async function loadCareer() {
   }
 }
 
-// has.hr itself never distinguishes "short track"/indoor-specific variants
-// the way WA's own column naming does -- just "dvorana" (indoor hall) vs
-// nothing (outdoor) -- so the table mirrors that: two plain sections (no
-// per-row suffix) with a divider between them, rather than suffixing every
-// indoor row's discipline name.
+// Like has.hr: outdoor and indoor ("dvorana") are separate sections, with no
+// per-row suffix.
 function sortedDisciplineRows(disciplines) {
   return [...disciplines.values()].sort((a, b) => {
     if (sortMode === "discipline") return disciplineCompare(a.rawName, b.rawName);
@@ -119,25 +117,12 @@ function sortedDisciplineRows(disciplines) {
   });
 }
 
-// One row per discipline, one column per year -- cell is that year's best
-// mark (a discipline can have many races in a season; the season-best per
-// (discipline, year) and the all-time PB are both computed client-side here
-// from mark_value + higher_is_better, since the API now returns every race
-// rather than flagging a single season-best row) -- plus PB/PB Year/WA pts
-// columns, mirroring the old backend's GetAthleteCarrer pivot instead of a
-// flat one-row-per-race list.
+// One row per discipline, one column per year (that year's best mark), plus
+// PB / PB year / WA points. Season bests and PB are worked out here from
+// mark_value + higher_is_better, since the API returns every race.
 function renderProgressionTable(results) {
-  // exclude_from_ranking covers wind-assisted marks AND every other
-  // irregular-conditions case has.hr flags (out-of-stadium, no wind data,
-  // etc. -- see parse_tables.CONDITION_FLAG_PHRASES). A wind-assisted mark
-  // is very often the fastest one on record for a discipline/year, so
-  // without this filter it would win the season-best/PB comparison below
-  // and get shown as if it were a real, ranking-eligible result. Outdoor and
-  // indoor get their own section below (see buildSectionRows), so a
-  // discipline run both ways still ends up as two distinct rows here --
-  // unlike athleteSingleYear.html, invalid marks aren't broken out into
-  // their own row here, they're just excluded from ever being picked as a
-  // best mark.
+  // exclude_from_ranking marks (wind-assisted, irregular conditions) never
+  // count as a season best or PB; a wind-assisted mark is often the fastest.
   const individual = results.filter(r => r.mark_value != null && !r.exclude_from_ranking);
   const years = [...new Set(individual.map(r => r.year))].sort((a, b) => a - b);
 
@@ -160,11 +145,8 @@ function renderProgressionTable(results) {
     if (better) d.byYear.set(r.year, r);
   }
 
-  // Default: has.hr's own event program order (see discipline-order.js),
-  // matching how Club records is sorted. The "Most practiced" toggle instead
-  // puts the disciplines with the most years of data first (the athlete's
-  // main events ahead of one-off/occasional ones), ties falling back to
-  // alphabetical.
+  // Default: has.hr's event order (discipline-order.js). "Most practiced"
+  // puts the disciplines with the most years first, ties alphabetical.
   const rows = sortedDisciplineRows(disciplines);
   for (const d of rows) {
     d.pb = [...d.byYear.values()].reduce((best, r) => {
@@ -191,11 +173,8 @@ function renderProgressionTable(results) {
     ["europe_rank_u18", "Europe rank (U18)"],
   ];
 
-  // Most rank columns are NULL for most athletes (e.g. world/europe ranks
-  // only ever get filled in once an athlete's mark clears the WA presence
-  // gate -- see wa_ranking.py's module docstring). Rather than showing 14
-  // mostly-empty columns, keep only the ones where at least one discipline's
-  // PB actually has a value.
+  // Show only rank columns where at least one PB has a value (world/Europe
+  // ranks are empty for most athletes).
   const RANK_COLUMNS = ALL_RANK_COLUMNS.filter(([field]) =>
     rows.some(d => d.pb && d.pb[field] != null)
   );
@@ -222,12 +201,9 @@ function renderProgressionTable(results) {
     </tr>`;
   }
 
-  // Outdoor and indoor ("Dvorana") are two tabs over the same table rather
-  // than one long table, matching has.hr's own "dvorana vs nothing" split
-  // without a per-row suffix. The Dvorana tab only shows up at all once
-  // there's something to show in it; if the previously-active tab has
-  // nothing for this athlete (e.g. switching to one with no indoor results
-  // while Dvorana was selected), fall back to Outdoor.
+  // Outdoor and "Dvorana" are two tabs over the same table; the Dvorana tab
+  // only appears when there's indoor data. If the active tab is empty for
+  // this athlete, fall back to Outdoor.
   const outdoorRows = rows.filter(d => !d.indoor);
   const indoorRows = rows.filter(d => d.indoor);
   $("#tabDvoranaItem").toggle(indoorRows.length > 0);
@@ -241,9 +217,8 @@ function renderProgressionTable(results) {
        <thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
      </table>`
   );
-  // order=[] keeps the row order we just built instead of DataTables
-  // silently re-sorting column 0 (Discipline) alphabetically on load.
-  initDataTable([]);
+  // order=[] keeps the row order built above.
+  initDataTable([], { filename: `${athleteName} - career${activeSurface === "indoor" ? " (dvorana)" : ""}` });
 }
 
 function setSortMode(mode) {

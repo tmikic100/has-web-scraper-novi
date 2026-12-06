@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — Athletics DB</title>
+<link href="../css/bootstrap.min.css" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="../css/theme.css" rel="stylesheet">
+<script src="../js/jquery-3.6.1.min.js"></script>
+<script src="../js/config.js"></script>
+<script src="../js/data-cache.js"></script>
+</head>
+<body>
+<div id="navbar"></div>
+
+<div class="p-3 m-0 border-0">
+  <div class="page-header">
+    <h4 class="mb-1">Admin</h4>
+    <p class="text-muted mb-0">Control which clubs are shown on the public site.</p>
+  </div>
+
+  <div id="loginSection" class="row mb-3">
+    <div class="col-12 col-md-6">
+      <div class="input-group mb-2">
+        <span class="input-group-text">Password:</span>
+        <input type="password" class="form-control" id="passwordInput" placeholder="Admin password">
+        <button id="loginButton" type="button" class="btn btn-outline-primary">Log in</button>
+      </div>
+      <div id="loginError" class="text-danger" style="display:none;"></div>
+    </div>
+  </div>
+
+  <div id="clubsSection" style="display:none;">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+      <p class="text-muted mb-0">
+        Clubs with the switch off are hidden from the public club list and
+        autocomplete, but their data is still reachable directly through the API.
+      </p>
+      <button id="logoutButton" type="button" class="btn btn-sm btn-outline-secondary">Log out</button>
+    </div>
+    <div class="d-flex align-items-center gap-3 mb-2">
+      <strong id="visibilitySummary"></strong>
+      <button id="showAllButton" type="button" class="btn btn-sm btn-outline-primary">Show all clubs</button>
+    </div>
+    <p class="text-muted small mb-2">
+      <strong>Preview</strong> shows the site as if only that club were public, in this
+      browser only (a cookie) &mdash; nothing changes for other visitors.
+      <span id="previewStatus"></span>
+    </p>
+    <div id="clubsError" class="text-danger" style="display:none;"></div>
+    <table class="table table-sm">
+      <thead>
+        <tr><th>Club</th><th>City</th><th>Public</th><th></th></tr>
+      </thead>
+      <tbody id="clubsTableBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script type="module">
+$(function () {
+  $("#navbar").load("../templates/navbar.html");
+});
+
+const TOKEN_KEY = "admin_token";
+
+function getToken() {
+  return sessionStorage.getItem(TOKEN_KEY);
+}
+
+function showClubsSection() {
+  document.getElementById("loginSection").style.display = "none";
+  document.getElementById("clubsSection").style.display = "";
+}
+
+function showLoginSection() {
+  document.getElementById("loginSection").style.display = "";
+  document.getElementById("clubsSection").style.display = "none";
+}
+
+async function login() {
+  const password = document.getElementById("passwordInput").value;
+  const errorBox = document.getElementById("loginError");
+  errorBox.style.display = "none";
+  try {
+    const res = await fetch(`${API_BASE_URL}/admin/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    if (!res.ok) {
+      errorBox.textContent = "Wrong password.";
+      errorBox.style.display = "";
+      return;
+    }
+    const data = await res.json();
+    sessionStorage.setItem(TOKEN_KEY, data.token);
+    document.getElementById("passwordInput").value = "";
+    showClubsSection();
+    loadClubs();
+  } catch (e) {
+    errorBox.textContent = "Could not reach the server.";
+    errorBox.style.display = "";
+  }
+}
+
+function logout() {
+  sessionStorage.removeItem(TOKEN_KEY);
+  showLoginSection();
+}
+
+async function loadClubs() {
+  const errorBox = document.getElementById("clubsError");
+  errorBox.style.display = "none";
+  const res = await fetch(`${API_BASE_URL}/admin/clubs`, {
+    headers: { Authorization: `Bearer ${getToken()}` },
+  });
+  if (res.status === 401) {
+    logout();
+    return;
+  }
+  const clubs = await res.json();
+  const tbody = document.getElementById("clubsTableBody");
+  tbody.innerHTML = clubs.map(club => `
+    <tr>
+      <td>${club.name} (${club.short_name})</td>
+      <td>${club.city ?? ""}</td>
+      <td>
+        <div class="form-check form-switch">
+          <input class="form-check-input visibility-toggle" type="checkbox"
+                 data-short-name="${club.short_name}" ${club.is_public ? "checked" : ""}>
+        </div>
+      </td>
+      <td class="text-nowrap">
+        <button type="button" class="btn btn-sm btn-outline-secondary show-only-button"
+                data-short-name="${club.short_name}">Only this club</button>
+        <button type="button" class="btn btn-sm btn-outline-warning preview-button"
+                data-short-name="${club.short_name}">Preview</button>
+      </td>
+    </tr>
+  `).join("");
+
+  tbody.querySelectorAll(".visibility-toggle").forEach(toggle => {
+    toggle.addEventListener("change", () => setVisibility(toggle));
+  });
+  tbody.querySelectorAll(".show-only-button").forEach(button => {
+    button.addEventListener("click", () => adminPost(`/admin/clubs/${button.dataset.shortName}/show-only`));
+  });
+  tbody.querySelectorAll(".preview-button").forEach(button => {
+    button.addEventListener("click", () => {
+      setPreviewClub(button.dataset.shortName);
+      location.reload();
+    });
+  });
+  updateSummary();
+  updatePreviewStatus();
+}
+
+function updatePreviewStatus() {
+  const club = getPreviewClub();
+  const status = document.getElementById("previewStatus");
+  status.textContent = club ? `Currently previewing ${club} — use "Exit preview" in the yellow bar to stop.` : "";
+}
+
+function updateSummary() {
+  const toggles = [...document.querySelectorAll(".visibility-toggle")];
+  const visible = toggles.filter(t => t.checked);
+  let text;
+  if (visible.length === toggles.length) text = `Public: all ${toggles.length} clubs`;
+  else if (visible.length === 1) text = `Public: only ${visible[0].dataset.shortName}`;
+  else text = `Public: ${visible.length} of ${toggles.length} clubs`;
+  document.getElementById("visibilitySummary").textContent = text;
+}
+
+async function adminPost(path) {
+  const errorBox = document.getElementById("clubsError");
+  errorBox.style.display = "none";
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${getToken()}` },
+  });
+  if (res.status === 401) {
+    logout();
+    return;
+  }
+  if (!res.ok) {
+    errorBox.textContent = "Could not update visibility.";
+    errorBox.style.display = "";
+    return;
+  }
+  loadClubs();
+}
+
+async function setVisibility(toggle) {
+  const errorBox = document.getElementById("clubsError");
+  errorBox.style.display = "none";
+  const shortName = toggle.dataset.shortName;
+  const isPublic = toggle.checked;
+  toggle.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE_URL}/admin/clubs/${shortName}/visibility`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${getToken()}`,
+      },
+      body: JSON.stringify({ is_public: isPublic }),
+    });
+    if (res.status === 401) {
+      logout();
+      return;
+    }
+    if (!res.ok) {
+      toggle.checked = !isPublic;
+      errorBox.textContent = "Could not update visibility.";
+      errorBox.style.display = "";
+    }
+  } finally {
+    toggle.disabled = false;
+    updateSummary();
+  }
+}
+
+document.getElementById("loginButton").addEventListener("click", login);
+document.getElementById("passwordInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") login();
+});
+document.getElementById("logoutButton").addEventListener("click", logout);
+document.getElementById("showAllButton").addEventListener("click", () => adminPost("/admin/clubs/show-all"));
+
+if (!LOCAL_TESTING) {
+  // Production has no admin: the deployed API has no /admin routes.
+  document.getElementById("loginSection").innerHTML =
+    '<p class="text-muted">Admin is only available when testing locally. ' +
+    'In production, the clubs shown are set in the database (club.is_public).</p>';
+} else if (getToken()) {
+  showClubsSection();
+  loadClubs();
+} else {
+  showLoginSection();
+}
+</script>
+<script src="../js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

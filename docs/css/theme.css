@@ -283,3 +283,12 @@ h1 { font-weight: 700; }
 .page-header {
   margin-bottom: 1.25rem;
 }
+
+/* Admin link etc.: local testing only (see js/config.js). */
+.local-only {
+  display: none !important;
+}
+
+.local-testing .local-only {
+  display: revert !important;
+}

@@ -23,20 +23,22 @@
     <h4 class="mb-1">Club statistics</h4>
     <p class="text-muted mb-0">A scored individual ranking for a club's season.</p>
   </div>
-  <div class="row mb-3">
-    <div class="input-group mb-1 autocomplete">
-      <span class="input-group-text">Club:</span>
-      <input type="text" class="form-control autocomplete" id="clubNameInput" placeholder="Type a club name...">
-      <button id="clubSearchBtn" type="button" class="btn btn-outline-secondary" style="display:none;">Search</button>
+  <div class="row g-2 mb-3">
+    <div class="col-12 col-md-7">
+      <div class="input-group autocomplete">
+        <span class="input-group-text">Club:</span>
+        <input type="text" class="form-control autocomplete" id="clubNameInput" placeholder="Type a club name...">
+        <button id="clubSearchBtn" type="button" class="btn btn-outline-secondary" style="display:none;">Search</button>
+      </div>
+      <ul id="clubMatchList" class="list-group mt-1" style="display:none; max-height:220px; overflow-y:auto;"></ul>
     </div>
-    <ul id="clubMatchList" class="list-group mb-3" style="display:none; max-height:220px; overflow-y:auto;"></ul>
-    <div class="input-group mb-3">
-      <span class="input-group-text">Year:</span>
-      <select id="yearSelect" class="form-select"></select>
+    <div class="col-12 col-md-5">
+      <div class="input-group">
+        <span class="input-group-text">Year:</span>
+        <select id="yearSelect" class="form-select"></select>
+      </div>
     </div>
-    <div class="col" id="buttons">
-      <button id="getDataButton" type="button" class="btn btn-outline-primary" disabled>Get Data</button>
-    </div>
+    <div class="col-12" id="buttons"></div>
   </div>
 
   <div class="row mb-3">
@@ -66,10 +68,11 @@ $(function () {
 });
 
 let clubCode = null;
+const loaded = new Map(); // "club|year" -> ranking, for this page visit
 
 const COLUMNS = [
   { field: "rank", label: "Rank" },
-  { field: "discipline", label: "Discipline" },
+  { field: "discipline", label: "Discipline", format: row => row.indoor ? `${row.discipline} (dvorana)` : row.discipline },
   { field: "athlete_name", label: "Athlete" },
   { field: "mark", label: "Mark" },
   { field: "date", label: "Date" },
@@ -86,22 +89,37 @@ async function loadSeasons() {
 async function loadStatistics() {
   const year = document.getElementById("yearSelect").value;
   if (!clubCode || !year) return;
-  $("#spinner").show();
-  try {
-    const res = await fetch(`${API_BASE_URL}/clubs/${clubCode}/statistics?year=${year}`);
-    const data = await res.json();
-    // Locked to WA-points rank order -- it's already sorted that way by the
-    // API (see _individual_best_scores), and letting a click on, say, the
-    // "Athlete" column re-sort it alphabetically would break that ranking.
-    renderDataTable(data.ranking, COLUMNS, { ordering: false });
-  } finally {
-    $("#spinner").hide();
+  const key = `${clubCode}|${year}`;
+  if (!loaded.has(key)) {
+    $("#spinner").show();
+    try {
+      // ?v= lets the browser reuse its cached copy until the data changes.
+      const params = new URLSearchParams({ year, v: (await getDataVersion()) || "" });
+      const res = await fetch(`${API_BASE_URL}/clubs/${clubCode}/statistics?${params}`);
+      loaded.set(key, (await res.json()).ranking);
+    } finally {
+      $("#spinner").hide();
+    }
   }
+  // Locked to WA-points rank order: the API already sorts it, and a click on
+  // e.g. "Athlete" re-sorting it alphabetically would break the ranking.
+  renderDataTable(loaded.get(key), COLUMNS, { ordering: false, filename: `${clubCode}_${year}_statistics` });
 }
 
-document.getElementById("getDataButton").addEventListener("click", loadStatistics);
+document.getElementById("yearSelect").addEventListener("change", loadStatistics);
 
-getCachedList("clubs", `${API_BASE_URL}/clubs/list`).then(clubs => {
+Promise.all([getCachedList("clubs", `${API_BASE_URL}/clubs/list`), loadSeasons()]).then(([clubs]) => {
+  // Site locked to a single club (see admin.html): nothing to choose, so
+  // show that club's latest season straight away.
+  if (clubs.length === 1) {
+    clubCode = clubs[0].short_name;
+    const input = document.getElementById("clubNameInput");
+    input.value = clubs[0].label;
+    input.disabled = true;
+    loadStatistics();
+    return;
+  }
+
   setupSearch({
     inputId: "clubNameInput",
     buttonId: "clubSearchBtn",
@@ -110,12 +128,10 @@ getCachedList("clubs", `${API_BASE_URL}/clubs/list`).then(clubs => {
     valueField: "short_name",
     onSelect: (item) => {
       clubCode = item.value;
-      document.getElementById("getDataButton").disabled = false;
+      loadStatistics();
     },
   });
 });
-
-loadSeasons();
 </script>
 <script src="../js/bootstrap.bundle.min.js"></script>
 </body>
