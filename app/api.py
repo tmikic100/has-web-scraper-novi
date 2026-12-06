@@ -308,15 +308,20 @@ def list_athletes(club: Optional[str] = PREVIEW_CLUB):
         if not club and _all_clubs_public(conn):
             rows = conn.execute('SELECT id, name, birth_year FROM athlete ORDER BY name').fetchall()
         else:
-            # Locked to specific club(s): only athletes who were in one of
-            # them in at least one season.
+            # Locked to specific club(s): only athletes whose latest club
+            # (their most recent season) is one of them. Someone who moved on
+            # isn't listed, but their marks for the club still count in its
+            # records and statistics (those go by the club each season).
             condition, params = _shown_clubs_condition(conn, club)
             rows = conn.execute(f"""
                 SELECT a.id, a.name, a.birth_year FROM athlete a
-                WHERE EXISTS (
-                    SELECT 1 FROM clubathlete ca JOIN club c ON c.id = ca.club_id
-                    WHERE ca.athlete_id = a.id AND {condition}
-                )
+                JOIN clubathlete ca ON ca.athlete_id = a.id
+                JOIN season s ON s.id = ca.season_id
+                JOIN club c ON c.id = ca.club_id
+                WHERE {condition}
+                  AND s.year = (SELECT MAX(s2.year) FROM clubathlete ca2
+                                JOIN season s2 ON s2.id = ca2.season_id
+                                WHERE ca2.athlete_id = a.id)
                 ORDER BY a.name
             """, params).fetchall()
         return [

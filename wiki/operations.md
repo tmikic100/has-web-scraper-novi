@@ -113,7 +113,10 @@ SELECT short_name, name FROM club WHERE is_public;  -- what's shown now
 ```
 
 With exactly one club shown, the club pages skip the club search and open
-that club directly, and the athlete search only lists that club's athletes.
+that club directly, and the athlete search only lists athletes whose latest
+club is that club. Records and statistics still include everyone who ran for
+the club in a given season, even if they've moved on since (e.g. a former
+Agram athlete's Agram-era records).
 New clubs from has.hr's directory start as shown (`DEFAULT TRUE`), so after
 "only Agram", run the first statement again if a new club appears. The
 website's list cache picks up the change on the next page load (`/visibility`).

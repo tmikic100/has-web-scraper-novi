@@ -12,7 +12,7 @@ at `/docs` on a running API.
 | `GET /version` | current data version (see [Caching](#caching)) | `data-cache.js` |
 | `GET /seasons` | years with data, newest first | year dropdowns |
 | `GET /visibility` | fingerprint of which clubs are shown | `data-cache.js` (cache invalidation) |
-| `GET /athletes/list` | `{id, name, label}` for every athlete | athlete search (cached in the browser) |
+| `GET /athletes/list` | `{id, name, label}` for every athlete; when clubs are hidden, only athletes whose latest club is shown | athlete search (cached in the browser) |
 | `GET /clubs/list` | `{short_name, name, label}` for shown clubs | club search |
 | `GET /athletes/search?name=&exact=` | athletes by current name or any alias | — |
 | `GET /athletes/{id}/career` | athlete + every result, with rank history | athleteCareer page |
