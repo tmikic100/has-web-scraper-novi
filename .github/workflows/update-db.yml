@@ -3,11 +3,22 @@ name: Update database
 on:
   schedule:
     - cron: '0 5 * * 1' # weekly, Monday 05:00 UTC
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run every step even if has.hr hasn't changed"
+        type: boolean
+        default: false
+
+# Being replaced by the Railway cron service `weekly-update`; once
+# that runs, remove the schedule above. Both running is harmless: the second
+# one finds nothing changed and stops.
+concurrency: weekly-update
 
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 340
     # The database AND the WA scrape cache both live in Railway Postgres
     # now (see app/db.py / pipeline/wa_ranking.Cache), not committed files -- this job
     # has nothing left to commit back to the repo, unlike when it used to
@@ -29,11 +40,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Scrape latest season tables
-        run: python -m pipeline.downloader
-
-      - name: Update database (incremental -- keeps prior weeks' results)
-        run: python -m pipeline.build_db
-
-      - name: Update national rankings (current season)
-        run: python -m pipeline.wa_ranking --scope national
+      # Downloads this season from has.hr and stops there if nothing changed
+      # since the last successful run; otherwise build_db + national and
+      # international rankings (~3.5 h). See pipeline/weekly_update.py.
+      # Run manually with force=true to redo every step anyway.
+      - name: Weekly update
+        run: python -m pipeline.weekly_update ${{ inputs.force && '--force' || '' }}

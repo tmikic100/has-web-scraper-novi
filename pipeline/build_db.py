@@ -680,13 +680,16 @@ def season_files(year_dir):
     )
 
 
-def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
+def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None):
     """Loads every year folder in data_dir into `schema`.
 
     fresh=True wipes the schema first and runs SCHEMA_SQL; otherwise the
     existing data is kept and only new results are added. An incremental run
     on a database from an older schema version fails on missing columns, so
     use --fresh after schema changes.
+
+    only_year: load just that year's folder (the weekly run, which only
+    downloads the current season); every other season is left as it is.
 
     --test passes the fixture folder and TEST_SCHEMA; nothing else differs."""
     print(f"Target: {db.describe(schema)}{' (fresh)' if fresh else ''}")
@@ -707,6 +710,10 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA):
         key=lambda p: int(p.name),
         reverse=True,
     )
+    if only_year is not None:
+        year_dirs = [p for p in year_dirs if int(p.name) == only_year]
+        if not year_dirs:
+            raise SystemExit(f"no {only_year} folder in {data_dir} -- run the downloader first")
 
     total_rows = 0
     for year_dir in year_dirs:
@@ -759,6 +766,9 @@ if __name__ == '__main__':
                          help='wipe the target database and rebuild from scratch '
                               'instead of the default incremental update (needed after a '
                               'schema change)')
+    parser.add_argument('--current-season', action='store_true',
+                         help="load only this calendar year's folder (incremental only; the "
+                              'weekly workflow, which downloads just this season)')
     parser.add_argument('--test', action='store_true',
                          help='build the "test_build" SQLite database from the fixtures in '
                               'data/test_data/ instead of the real data')
@@ -778,6 +788,9 @@ if __name__ == '__main__':
         print(f"Available test weeks: {weeks}" if weeks else "No test-week snapshots found.")
         raise SystemExit
 
+    if args.current_season and (args.fresh or args.test):
+        parser.error('--current-season only makes sense for an incremental update of the '
+                     'real data (a --fresh build needs every season)')
     if args.test_week is not None and not args.test:
         parser.error('--test-week requires --test')
     if args.test and db.is_postgres():
@@ -799,4 +812,4 @@ if __name__ == '__main__':
             print(f"[test] copied {src.name} -> {dst}")
         build(fresh=args.fresh, data_dir=TEST_DATA_DIR, schema=TEST_SCHEMA)
     else:
-        build(fresh=args.fresh)
+        build(fresh=args.fresh, only_year=datetime.now().year if args.current_season else None)

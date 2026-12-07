@@ -23,14 +23,23 @@ has.hr ──► pipeline/downloader.py ──► data/tablice_sezone/   raw sea
 | Website (`docs/`) | GitHub Pages | every push to `master` |
 | API (`app/`) | Railway, from the `Dockerfile` | every push to `master` |
 | Database | Railway Postgres | — |
-| Weekly update | GitHub Actions `update-db.yml` | Mondays 05:00 UTC |
-| International ranks | GitHub Actions `update-international-ranking.yml` | Mondays 06:00 UTC |
+| Weekly update | GitHub Actions `update-db.yml`; moving to a Railway cron service (`Dockerfile.pipeline`) | Mondays 05:00 UTC |
+| International ranks, on demand | GitHub Actions `update-international-ranking.yml` | manual only |
 
-The weekly update runs `downloader` → `build_db` → `wa_ranking --scope national`.
-International ranks run separately an hour later because they make many
-requests to worldathletics.org.
+The weekly update is one command, `python -m pipeline.weekly_update`:
 
-The Docker image contains only `app/`. The pipeline never runs on Railway.
+1. Download this season's tables from has.hr.
+2. Compare their sha256 fingerprint with the one the last successful run
+   stored in `build_info` (`source_hashes`).
+3. Nothing changed: stop. Nothing is written and worldathletics.org isn't
+   contacted.
+4. Something changed: `build_db --current-season` → national ranks →
+   international ranks (about 3 h of worldathletics.org requests). The new
+   fingerprint is stored only after all three succeed, so a failed run is
+   redone the next week.
+
+The API image (`Dockerfile`) contains only `app/`. The weekly-update image
+(`Dockerfile.pipeline`) adds `pipeline/` and the WA scoring tables.
 
 ## One database layer, two backends
 

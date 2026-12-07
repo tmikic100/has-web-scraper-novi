@@ -1,0 +1,16 @@
+# The weekly update (pipeline/weekly_update.py) as a Railway cron service.
+# Separate from the API image (Dockerfile), which only contains app/.
+# Railway setup: wiki/operations.md, "Weekly update on Railway".
+FROM python:3.12-slim
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app/ ./app/
+COPY pipeline/ ./pipeline/
+# WA scoring tables (the PDF they come from isn't needed at runtime).
+COPY data/wa_scoring_cache.json ./data/wa_scoring_cache.json
+
+# Runs once and exits; Railway starts it again on the cron schedule.
+CMD ["python", "-m", "pipeline.weekly_update"]

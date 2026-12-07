@@ -9,7 +9,9 @@ File names changed over the years (.txt/.htm/.html, different prefixes), so
 season tables are found by reading the links on has.hr's index page rather
 than by building names.
 
-Run: python -m pipeline.downloader
+Run: python -m pipeline.downloader                   every season + clubs
+     python -m pipeline.downloader --current-season  this year only + clubs
+                                                     (the weekly workflow)
 """
 import os
 import re
@@ -65,11 +67,18 @@ def get_table_links():
     return unique_links
 
 
-def download_all():
+def download_all(current_season_only=False):
     """Downloads every season table into data/tablice_sezone/<year>/. Files
-    already on disk are skipped, except the current year's."""
+    already on disk are skipped, except the current year's.
+
+    current_season_only: only this calendar year's files. Past seasons never
+    change, and the weekly run on GitHub starts with no data/ folder, so
+    without this it would fetch all 25 seasons every week for nothing."""
     links = get_table_links()
-    print(f"Found {len(links)} season table files.")
+    if current_season_only:
+        links = [l for l in links if f"/tabsez/{CURRENT_YEAR}/" in l]
+    print(f"Found {len(links)} season table files"
+          f"{f' for {CURRENT_YEAR}' if current_season_only else ''}.")
 
     for i, url in enumerate(links, 1):
         match = re.search(r"/tabsez/(\d{4})/([^/]+)$", url)
@@ -155,5 +164,10 @@ def download_records():
 
 
 if __name__ == "__main__":
-    download_all()
+    import argparse
+    parser = argparse.ArgumentParser(description="Download has.hr season tables and the club directory.")
+    parser.add_argument("--current-season", action="store_true",
+                        help=f"only this calendar year's season tables ({CURRENT_YEAR})")
+    args = parser.parse_args()
+    download_all(current_season_only=args.current_season)
     download_clubs()

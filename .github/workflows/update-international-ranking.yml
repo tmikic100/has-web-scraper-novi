@@ -1,8 +1,8 @@
 name: Update international rankings
 
+# Manual only: the weekly run (update-db.yml -> pipeline.weekly_update) now
+# does the international ranking itself, and only when has.hr changed.
 on:
-  schedule:
-    - cron: '0 6 * * 1' # weekly, Monday 06:00 UTC -- 1h after update-db.yml's 05:00 UTC run
   workflow_dispatch: {}
 
 jobs:

@@ -1,7 +1,11 @@
-data/
-pipeline/
+# Shared by both images: Dockerfile (API, copies app/ only) and
+# Dockerfile.pipeline (weekly update, copies app/ + pipeline/ + the WA
+# scoring tables). Anything not listed here is sent to the build.
+data/*
+!data/wa_scoring_cache.json
 tools/
 docs/
+wiki/
 __pycache__/
 *.pyc
 *.log

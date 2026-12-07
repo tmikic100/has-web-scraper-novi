@@ -36,8 +36,11 @@ link and the admin page only work when the site is opened from localhost.
 
 | Command | Does |
 |---|---|
+| `python -m pipeline.weekly_update` | the weekly run: download this season, stop if has.hr hasn't changed, else build + both rankings (`--force`, `--check-only`) |
 | `python -m pipeline.downloader` | download has.hr season tables + club directory |
+| `python -m pipeline.downloader --current-season` | same, this calendar year's tables only (weekly workflow) |
 | `python -m pipeline.build_db` | add new results (incremental) |
+| `python -m pipeline.build_db --current-season` | add new results from this year's folder only (weekly workflow) |
 | `python -m pipeline.build_db --fresh` | rebuild from scratch |
 | `python -m pipeline.wa_ranking --scope national` | national ranks for this season |
 | `python -m pipeline.wa_ranking --scope international` | world/Europe ranks (slow, many web requests) |
@@ -69,7 +72,8 @@ A push to `master` deploys:
 - **API:** Railway builds the `Dockerfile` (the image contains `app/` only).
 - **Website:** GitHub Pages serves `docs/`.
 
-The data side runs on its own schedule (GitHub Actions, Mondays).
+The data side runs on its own schedule (Mondays; see "Weekly update on
+Railway" below).
 
 **Needs a production rebuild:** changes to the schema in `SCHEMA_SQL`, or
 changes to discipline names. Plain additions in `ENSURE_SQL` don't. Running
@@ -98,6 +102,41 @@ railway run --service Postgres py -m tools.push_production --yes            # ~2
 Railway environment: `DATABASE_URL` (reference to the Postgres service) only.
 Don't set `ADMIN_ENABLED` there: production has no admin.
 GitHub Actions secret: `DATABASE_URL` (the public proxy URL).
+
+## Weekly update on Railway
+
+GitHub starts scheduled workflows hours late (8–11 h on this repo), so the
+weekly update runs as a Railway cron service, `weekly-update`, which starts
+on time and reaches Postgres over the private network.
+
+Its settings live on the service itself, not in a file: Railway no longer
+accepts config files (`railway.json`) on new services.
+
+| Setting | Value |
+|---|---|
+| Source | this repo, `master` |
+| Dockerfile path | `Dockerfile.pipeline` (runs `python -m pipeline.weekly_update` and exits) |
+| Cron schedule | `0 5 * * 1` (Monday 05:00 UTC) |
+| Restart policy | Never |
+| Watch paths | `app/**`, `pipeline/**`, `requirements.txt`, `Dockerfile.pipeline` |
+| Variables | `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (private URL) |
+
+Useful commands:
+
+```
+railway cron list --service weekly-update          # recent runs, status, duration
+railway cron run --service weekly-update --yes     # run now, off schedule
+railway logs --service weekly-update               # output of the last run
+```
+
+A run's log ends with either "Nothing new on has.hr" or "Done; fingerprint
+saved." Railway starts a cron run only if the previous one has exited, so a
+slow international ranking can't overlap the next week's run.
+
+The GitHub workflow `update-db.yml` stays for manual runs (with a "force"
+option). Remove its `schedule:` block once Railway runs have succeeded.
+Until then both can run: whichever comes second finds nothing changed and
+stops.
 
 ## Which clubs the site shows
 

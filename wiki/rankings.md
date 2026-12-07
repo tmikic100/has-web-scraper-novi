@@ -47,4 +47,4 @@ irregular marks aren't ranked.
   returns as `rank_history`.
 
 National and international runs each write only their own columns. That's why
-they can run as separate weekly workflows.
+they can also run on their own (`update-international-ranking.yml`, manual).
