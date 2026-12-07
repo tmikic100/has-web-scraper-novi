@@ -4,10 +4,12 @@
 // with a "Download Excel" button.
 //   order     initial sort; pass [] to keep the order the rows were built in
 //   ordering  false disables header-click sorting (clubStatistics: rank order only)
-function initDataTable(order = [[0, 'asc']], { ordering = true, filename } = {}) {
+//   autoWidth false keeps the column widths the page set (fixed layout)
+function initDataTable(order = [[0, 'asc']], { ordering = true, filename, autoWidth = true } = {}) {
   const table = $("#DataTable").DataTable({
     paging: false,
     ordering,
+    autoWidth,
     info: false,
     searching: false,
     order,
@@ -39,25 +41,30 @@ function excelCell(data) {
 }
 
 // renderDataTable: builds a table from row objects and a column spec
-// ({label, field} or {label, format(row)}), then calls initDataTable.
-function renderDataTable(rows, columns, { ordering = true, filename } = {}) {
+// ({label, field} or {label, format(row)}, plus an optional className for
+// that column's cells, default "text-center"), then calls initDataTable.
+// fixed: true gives every column the same width on every render (each
+// column needs a width, e.g. "12%"), so switching tabs doesn't shift the
+// header; see .table-fixed in theme.css.
+function renderDataTable(rows, columns, { ordering = true, filename, fixed = false } = {}) {
   $("#DataTableDiv").empty();
   $(".buttons-excel").remove();
 
+  const colgroup = fixed ? `<colgroup>${columns.map(c => `<col style="width:${c.width}">`).join("")}</colgroup>` : "";
   const thead = columns.map(c => `<th class="text-center">${c.label}</th>`).join("");
   const tbody = rows.map(row => {
     const cells = columns.map(c => {
       const value = c.format ? c.format(row) : (row[c.field] ?? "");
-      return `<td class="text-center">${value}</td>`;
+      return `<td class="${c.className || "text-center"}">${value}</td>`;
     }).join("");
     return `<tr>${cells}</tr>`;
   }).join("");
 
   $("#DataTableDiv").append(
-    `<table id="DataTable" class="table app-table table-hover align-middle">
-       <thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
+    `<table id="DataTable" class="table app-table table-hover align-middle${fixed ? " table-fixed" : ""}">
+       ${colgroup}<thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody>
      </table>`
   );
 
-  initDataTable(undefined, { ordering, filename });
+  initDataTable(undefined, { ordering, filename, autoWidth: !fixed });
 }

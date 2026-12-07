@@ -105,14 +105,31 @@ const CATEGORIES = [
   { value: "u14", men: "Mlađi kadeti (U14)", women: "Mlađe kadetkinje (U14)" },
 ];
 
+// Youth events carry their spec in brackets, e.g. "Osmoboj (100m, dalj,
+// kugla 5kg, ...)" or "80 m prepone (0,762m/7,5m)": the name stays on the
+// first line, the spec goes on a small second line. The space before the
+// span keeps "Name (spec)" readable in the Excel export, which drops tags.
+function disciplineCell(row) {
+  const m = /^(.*?)\s*(\(.*\))$/.exec(row.discipline || "");
+  if (!m) return row.discipline ?? "";
+  return `${m[1]} <span class="record-spec">${m[2]}</span>`;
+}
+
+// Relay rows list all runners: smaller, so the row doesn't grow too tall.
+function athleteCell(row) {
+  const name = row.athlete_name ?? "";
+  return row.birth_year == null && name.includes(",") ? `<span class="small">${name}</span>` : name;
+}
+
+const ONE_LINE = "text-center text-nowrap";
 const COLUMNS = [
-  { field: "discipline", label: "Discipline" },
-  { field: "mark", label: "Result" },
-  { field: "wind", label: "Wind" },
-  { field: "athlete_name", label: "Athlete" },
-  { field: "birth_year", label: "YoB" },
-  { field: "city", label: "Venue" },
-  { field: "date", label: "Date" },
+  { label: "Discipline", format: disciplineCell, className: "text-start", width: "20%" },
+  { field: "mark", label: "Result", className: ONE_LINE, width: "11%" },
+  { field: "wind", label: "Wind", className: ONE_LINE, width: "7%" },
+  { label: "Athlete", format: athleteCell, className: "text-start", width: "28%" },
+  { field: "birth_year", label: "YoB", className: ONE_LINE, width: "7%" },
+  { field: "city", label: "Venue", className: "text-center", width: "13%" },
+  { field: "date", label: "Date", className: ONE_LINE, width: "14%" },
 ];
 
 // What's on screen. All 12 tables (category x sex) of a club and year come
@@ -156,8 +173,10 @@ function render() {
   }
 
   // ordering: false keeps has.hr's event order.
+  // fixed: same column widths on every tab, so the header doesn't move.
   renderDataTable(tables[state.surface], COLUMNS, {
     ordering: false,
+    fixed: true,
     filename: `${state.club}_records_${state.sex}_${state.category}_${state.surface}_${state.year || "all-time"}`,
   });
 }

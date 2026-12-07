@@ -276,6 +276,35 @@ h1 { font-weight: 700; }
   color: var(--ink-muted);
 }
 
+/* Fixed-layout tables (renderDataTable's fixed option): column widths come
+   from the <colgroup>, not the content, so every tab lines up the same.
+   Below 768px the table keeps a minimum width and scrolls sideways. */
+.app-table.table-fixed {
+  table-layout: fixed;
+  width: 100% !important;
+  min-width: 800px;
+}
+
+.app-table.table-fixed td {
+  overflow-wrap: anywhere;
+}
+
+/* clubRecords.html: the youth spec ("(kugla 5kg, ...)") on its own small
+   line under the event name. */
+.record-spec {
+  display: block;
+  font-size: .75rem;
+  line-height: 1.25;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 575.98px) {
+  .app-table thead th,
+  .app-table tbody td {
+    padding: .45rem .5rem;
+  }
+}
+
 .app-table-nested tbody tr:nth-child(even) {
   background-color: var(--brand-light);
 }
