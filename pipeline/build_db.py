@@ -356,6 +356,12 @@ class Loader:
         for athlete_id, club_id, season_id in self.conn.execute(
                 'SELECT athlete_id, club_id, season_id FROM clubathlete'):
             self.clubathlete_seen[(athlete_id, season_id)] = club_id
+        # Postgres returns DATE columns as datetime.date, but parsed rows carry
+        # ISO strings ("2026-12-04"); without this, no dated race would match
+        # and an incremental run on Postgres would insert every row again.
+        def iso(d):
+            return d.isoformat() if hasattr(d, 'isoformat') else d
+
         # race_cache mirrors the two race_key shapes built in load_row: individual races are
         # keyed by (discipline_id, season_id, athlete_id, mark, date, city) via their single
         # raceathlete row (r.info IS NULL); relay races are keyed by (discipline_id, season_id,
@@ -364,11 +370,11 @@ class Loader:
                 SELECT r.discipline_id, r.season_id, ra.athlete_id, r.mark, r.date, r.city, r.id
                 FROM race r JOIN raceathlete ra ON ra.race_id = r.id
                 WHERE r.info IS NULL"""):
-            self.race_cache[(discipline_id, season_id, athlete_id, mark, perf_date, city)] = race_id
+            self.race_cache[(discipline_id, season_id, athlete_id, mark, iso(perf_date), city)] = race_id
         for discipline_id, season_id, info, mark, perf_date, city, race_id in self.conn.execute("""
                 SELECT discipline_id, season_id, info, mark, date, city, id
                 FROM race WHERE info IS NOT NULL"""):
-            self.race_cache[(discipline_id, season_id, info, mark, perf_date, city)] = race_id
+            self.race_cache[(discipline_id, season_id, info, mark, iso(perf_date), city)] = race_id
         for race_id, club_id, age_groups in self.conn.execute(
                 'SELECT id, club_id, age_groups FROM race WHERE info IS NOT NULL'):
             self.relay_state[race_id] = (club_id, age_groups)

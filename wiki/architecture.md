@@ -23,7 +23,7 @@ has.hr ──► pipeline/downloader.py ──► data/tablice_sezone/   raw sea
 | Website (`docs/`) | GitHub Pages | every push to `master` |
 | API (`app/`) | Railway, from the `Dockerfile` | every push to `master` |
 | Database | Railway Postgres | — |
-| Weekly update | GitHub Actions `update-db.yml`; moving to a Railway cron service (`Dockerfile.pipeline`) | Mondays 05:00 UTC |
+| Weekly update | Railway cron service `weekly-update` (`Dockerfile.pipeline`); `update-db.yml` for manual runs | Mondays 05:00 UTC |
 | International ranks, on demand | GitHub Actions `update-international-ranking.yml` | manual only |
 
 The weekly update is one command, `python -m pipeline.weekly_update`:

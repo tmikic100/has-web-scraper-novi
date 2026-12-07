@@ -1,8 +1,8 @@
 name: Update database
 
+# Manual only: the weekly schedule runs on Railway (service `weekly-update`,
+# .railway/railway.ts), which starts on time; GitHub's schedule ran 8-11 h late.
 on:
-  schedule:
-    - cron: '0 5 * * 1' # weekly, Monday 05:00 UTC
   workflow_dispatch:
     inputs:
       force:
@@ -10,9 +10,6 @@ on:
         type: boolean
         default: false
 
-# Being replaced by the Railway cron service `weekly-update`; once
-# that runs, remove the schedule above. Both running is harmless: the second
-# one finds nothing changed and stops.
 concurrency: weekly-update
 
 jobs:

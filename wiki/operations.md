@@ -159,10 +159,9 @@ A run's log ends with either "Nothing new on has.hr" or "Done; fingerprint
 saved." Railway starts a cron run only if the previous one has exited, so a
 slow international ranking can't overlap the next week's run.
 
-The GitHub workflow `update-db.yml` stays for manual runs (with a "force"
-option). Remove its `schedule:` block once Railway runs have succeeded.
-Until then both can run: whichever comes second finds nothing changed and
-stops.
+The GitHub workflow `update-db.yml` is for manual runs only (with a "force"
+option). Don't start it while a Railway run is going: two builds at once
+would both insert the same new results.
 
 ## Which clubs the site shows
 
