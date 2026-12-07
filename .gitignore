@@ -35,3 +35,6 @@ data/wa_ranking_test_cache.json
 
 # output of the removed one-off AGR 2025 report
 data/AGR_2025_WA_points.csv
+
+# Railway IaC SDK (npm install), only for `railway config plan/apply`
+node_modules/

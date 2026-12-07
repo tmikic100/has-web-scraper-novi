@@ -99,9 +99,35 @@ railway run --service Postgres py -m tools.push_production --yes            # ~2
   bests of the current season), the rank history, and world/Europe ranks
   until the next international run.
 
+API service settings (Dockerfile, `/health` check, watch paths) are in
+`.railway/railway.ts`; see "Railway configuration" below.
+
 Railway environment: `DATABASE_URL` (reference to the Postgres service) only.
 Don't set `ADMIN_ENABLED` there: production has no admin.
 GitHub Actions secret: `DATABASE_URL` (the public proxy URL).
+
+## Railway configuration (`.railway/railway.ts`)
+
+Everything on Railway (Postgres and its volume, the API service, the
+`weekly-update` cron service) is described in `.railway/railway.ts`, Railway's
+Infrastructure as Code. It replaced `railway.json`, which Railway stopped
+reading on 2027-01-01. Variables (`DATABASE_URL`, ...) are *not* in the file;
+they're set in Railway.
+
+```
+npm install                  # once: Railway's SDK (needs Node 22+)
+railway config plan          # what would change on Railway, read-only
+railway config apply         # make Railway match the file (asks first)
+```
+
+- **Change a setting:** edit the file, `plan`, then `apply`, and commit the
+  file. A change made in the dashboard shows up in the next `plan` as a
+  difference; bring it back into the file with `railway config pull`.
+- **Removing a resource from the file deletes it on `apply`.** That includes
+  Postgres and its volume. Read the plan before applying.
+- **Don't add a `railway.json` back:** a root `railway.json` is applied to
+  every service built from the repo, which once made `weekly-update` build
+  the API image.
 
 ## Weekly update on Railway
 
@@ -109,8 +135,7 @@ GitHub starts scheduled workflows hours late (8–11 h on this repo), so the
 weekly update runs as a Railway cron service, `weekly-update`, which starts
 on time and reaches Postgres over the private network.
 
-Its settings live on the service itself, not in a file: Railway no longer
-accepts config files (`railway.json`) on new services.
+Its settings are in `.railway/railway.ts` (above):
 
 | Setting | Value |
 |---|---|
@@ -119,7 +144,8 @@ accepts config files (`railway.json`) on new services.
 | Cron schedule | `0 5 * * 1` (Monday 05:00 UTC) |
 | Restart policy | Never |
 | Watch paths | `app/**`, `pipeline/**`, `requirements.txt`, `Dockerfile.pipeline` |
-| Variables | `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (private URL) |
+| Variables | `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (private URL), `RAILWAY_DOCKERFILE_PATH` = `Dockerfile.pipeline` |
+| Region | EU West, next to Postgres |
 
 Useful commands:
 

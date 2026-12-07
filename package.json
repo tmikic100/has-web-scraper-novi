@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "Only for Railway's IaC SDK, used by `railway config plan/apply` on .railway/railway.ts. The project itself is Python.",
+  "engines": { "node": ">=22" },
+  "devDependencies": {
+    "railway": "^3.20.3"
+  }
+}

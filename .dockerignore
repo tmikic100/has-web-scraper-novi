@@ -12,3 +12,7 @@ __pycache__/
 .git/
 .venv/
 .claude/
+node_modules/
+.railway/
+package.json
+package-lock.json
