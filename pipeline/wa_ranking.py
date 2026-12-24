@@ -22,7 +22,8 @@ World / Europe ranks come from worldathletics.org toplists:
 - senior, U20, U18 have real WA lists. senior is the open list: everyone gets
   a senior rank. U20/U18 lists are only checked for athletes of that age.
 - U23 has no WA list: it's derived from the senior list by each row's date of
-  birth (BRACKET_MAX_AGE). Rows without a DOB count as senior only.
+  birth (ages 20-22: BRACKET_MIN_AGE/BRACKET_MAX_AGE). Rows without a DOB
+  count as senior only.
 - Rank = 1 + number of list entries strictly better than our mark (ties share
   a rank); no name matching needed (scan_bracket_list).
 - Cost gate: an athlete is only checked against world/Europe lists if their
@@ -55,6 +56,7 @@ if sys.stdout.encoding.lower() != 'utf-8':
 BASE_DIR = Path(__file__).resolve().parent.parent
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 TOPLIST_URL = "https://worldathletics.org/records/toplists"
+WIND_READING = 'regular'
 
 CURRENT_YEAR = date.today().year
 
@@ -62,7 +64,17 @@ CURRENT_YEAR = date.today().year
 # brackets without their own WA list: U23 internationally, all of them
 # nationally.
 BRACKET_MAX_AGE = {'u23': 22, 'u20': 19, 'u18': 17, 'u16': 15, 'u14': 13}
+# U23 is the one bracket with a lower bound: ages 20-22 only, as in has.hr's
+# "Mlađi seniori" tables and the European U23 Championships. (has.hr's U20
+# and younger tables include younger athletes, so those have no minimum.)
+BRACKET_MIN_AGE = {'u23': 20}
 INTERNATIONAL_DERIVED_BRACKETS = {'u23'}
+
+
+def in_bracket(bracket, birth_year, season_year):
+    """True if someone born in birth_year belongs in `bracket` that season."""
+    age = season_year - birth_year
+    return BRACKET_MIN_AGE.get(bracket, 0) <= age <= BRACKET_MAX_AGE[bracket]
 
 
 def eligible_brackets(birth_year, season_year):
@@ -71,8 +83,8 @@ def eligible_brackets(birth_year, season_year):
     brackets = {'senior'}
     if birth_year is None:
         return brackets
-    for bracket, max_age in BRACKET_MAX_AGE.items():
-        if birth_year >= season_year - max_age:
+    for bracket in BRACKET_MAX_AGE:
+        if in_bracket(bracket, birth_year, season_year):
             brackets.add(bracket)
     return brackets
 
@@ -262,7 +274,10 @@ def fetch_page(group, slug, gender, age_category, season, region_type, region, p
     params = {
         'regionType': region_type,
         'timing': 'electronic',
-        'windReading': 'all',
+        # Legal marks only: 'all' also lists wind-assisted marks (+2.0 m/s
+        # and over), which WA's official toplists leave out and which would
+        # rank our (legal) marks too low in sprints, hurdles and LJ/TJ.
+        'windReading': WIND_READING,
         'page': page,
         'bestResultsOnly': str(best_only).lower(),
         'maxResultsByCountry': 'all',
@@ -320,7 +335,8 @@ def scan_bracket_list(cache, force_refresh, group, slug, gender, age_category, s
     while unresolved_total > 0:
         # One cache entry per page of each list.
         cache_key = json.dumps(
-            [group, slug, gender, age_category, season, region_type, region, page], sort_keys=True)
+            [group, slug, gender, age_category, season, region_type, region, page, WIND_READING],
+            sort_keys=True)
         cached = cache.get(cache_key)
         rows = None if force_refresh else cached
         if rows is None:
@@ -342,8 +358,8 @@ def scan_bracket_list(cache, force_refresh, group, slug, gender, age_category, s
             if age_category == 'senior':
                 row_birth_year = int(row['dob'][:4]) if row['dob'] else None
                 if row_birth_year is not None:
-                    for bracket, max_age in BRACKET_MAX_AGE.items():
-                        if bracket in by_bracket and row_birth_year >= season - max_age:
+                    for bracket in BRACKET_MAX_AGE:
+                        if bracket in by_bracket and in_bracket(bracket, row_birth_year, season):
                             row_brackets.add(bracket)
             row_mark = row['mark_value']
             for b in row_brackets:
@@ -535,11 +551,8 @@ def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, d
 
     total_written = 0
     for i, ((discipline_id, discipline_name, female, indoor), athletes) in enumerate(group_items, 1):
+        # No WA equivalent (e.g. road walks): national ranks only.
         wa_disc = resolve_wa_discipline(discipline_name, indoor)
-        if wa_disc is None:
-            # No WA equivalent (e.g. combined events): not ranked at all.
-            continue
-        group_slug, disc_slug = wa_disc
         gender = 'women' if female else 'men'
 
         athlete_info = {}
@@ -559,7 +572,8 @@ def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, d
 
         race_count = sum(len(a['races']) for a in athlete_info.values())
         env = 'indoor' if indoor else 'outdoor'
-        print(f"  [{i}/{len(group_items)}] {discipline_name} {gender} ({env}, {disc_slug}): "
+        print(f"  [{i}/{len(group_items)}] {discipline_name} {gender} ({env}, "
+              f"{wa_disc[1] if wa_disc else 'no WA list'}): "
               f"{len(athlete_info)} athletes / {race_count} races", flush=True)
 
         # National ranking: pure has.hr-vs-has.hr comparison, no network call.
@@ -569,7 +583,8 @@ def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, d
             print(f"    national (has.hr-derived): {len(national_results)}/{race_count} races ranked", flush=True)
 
         world_results, europe_results = {}, {}
-        if do_international:
+        if do_international and wa_disc is not None:
+            group_slug, disc_slug = wa_disc
             # Croatia list only as a gate: who does WA know at all?
             _, seen_names = scan_scope(
                 cache, force_refresh, group_slug, disc_slug, gender, season_year,

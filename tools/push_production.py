@@ -40,9 +40,15 @@ def main():
     args = parser.parse_args()
     if not (args.yes or args.staging_only):
         parser.error('this replaces production data; pass --yes (or --staging-only for a trial)')
+    push(production_dsn(), staging_only=args.staging_only)
 
+
+def push(dsn, staging_only=False, label='production'):
+    """Replaces the build tables in `dsn`'s public schema with local
+    data/athletics.db (see module docstring). tools/local_pg.py reuses this
+    for the local test Postgres."""
     local = sqlite3.connect(db.sqlite_path(db.DEFAULT_SCHEMA))
-    pg = psycopg2.connect(production_dsn())
+    pg = psycopg2.connect(dsn)
     cur = pg.cursor()
 
     # 1. Staging schema with the current schema definition, filled from local.
@@ -82,7 +88,7 @@ def main():
         """)
     pg.commit()
 
-    if args.staging_only:
+    if staging_only:
         cur.execute(f'DROP SCHEMA {STAGING} CASCADE')
         pg.commit()
         print('staging-only: everything staged fine; dropped it again, public untouched')
@@ -101,7 +107,7 @@ def main():
     pg.autocommit = True
     cur.execute('ANALYZE')
     cur.execute("SELECT value FROM build_info WHERE key = 'data_version'")
-    print('production now at data version', (cur.fetchone() or ['?'])[0])
+    print(f'{label} now at data version', (cur.fetchone() or ['?'])[0])
     pg.close()
     local.close()
 

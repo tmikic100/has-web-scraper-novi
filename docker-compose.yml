@@ -1,0 +1,40 @@
+# Local Postgres for testing pipeline/API changes before they reach Railway.
+# Same major version as Railway's Postgres (18). See wiki/operations.md
+# "Local Postgres" for the workflow.
+#
+#   docker compose up -d db                      # start Postgres on localhost:5433
+#   py -m tools.local_pg load                    # fill it from data/athletics.db
+#   docker compose run --rm pipeline             # run the Railway cron image against it
+#   docker compose down                          # stop (data kept); add -v to wipe it
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: hws
+      POSTGRES_PASSWORD: hws
+      POSTGRES_DB: hws
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hws -d hws"]
+      interval: 2s
+      retries: 30
+
+  # The exact image Railway's weekly-update cron runs (Dockerfile.pipeline).
+  # Extra args replace the default command, e.g.
+  #   docker compose run --rm pipeline python -m pipeline.weekly_update --check-only
+  pipeline:
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    environment:
+      DATABASE_URL: postgresql://hws:hws@db:5432/hws
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["pipeline"]
+
+volumes:
+  pgdata:

@@ -45,6 +45,8 @@ link and the admin page only work when the site is opened from localhost.
 | `python -m pipeline.wa_ranking --scope national` | national ranks for this season |
 | `python -m pipeline.wa_ranking --scope international` | world/Europe ranks (slow, many web requests) |
 | `python -m tools.check_records` | compare our records with has.hr's lists |
+| `python -m tools.check_ranks` | compare national ranks with has.hr's season-table positions |
+| `python -m tools.check_wa_ranks --discipline NAME` | compare world/Europe senior ranks with WA's own |
 | `python -m tools.push_production --yes` | replace production's data with the local build (see Deploying) |
 | `python -m tools.gen_record_events` | regenerate `app/record_events.py` |
 | `python -m app.auth <password>` | print admin login env vars (local testing) |
@@ -64,6 +66,37 @@ ATHLETICS_SCHEMA=test_build uvicorn app.api:app      # API on the test data
 
 Fixtures live in `data/test_data/`. Add `snapshots/weekN_ssm26.html` to
 simulate more weeks.
+
+## Local Postgres
+
+Production runs Postgres 18, which behaves differently from SQLite in some
+places. For example, DATE columns come back as `datetime.date`, which caused
+the duplicate-races bug in December 2026. Before a pipeline change goes to
+Railway, run it against a local Postgres 18. You need Docker Desktop
+([docker-compose.yml](../docker-compose.yml)).
+
+```
+docker compose up -d db                  # Postgres on localhost:5433 (hws/hws)
+py -m tools.local_pg load                # copy data/athletics.db into it
+py -m tools.local_pg status              # row counts + data version
+
+# point any tool at it (PowerShell: $env:DATABASE_URL = "...")
+DATABASE_URL=postgresql://hws:hws@localhost:5433/hws py -m pipeline.build_db --current-season
+DATABASE_URL=postgresql://hws:hws@localhost:5433/hws uvicorn app.api:app
+
+# the exact image the Railway cron runs
+docker compose run --rm pipeline                                   # full weekly_update
+docker compose run --rm pipeline python -m pipeline.weekly_update --check-only
+
+docker compose down                      # stop; data kept (add -v to wipe)
+```
+
+To test against what's live, first pull production into SQLite
+(`railway run --service Postgres py -m tools.pull_production`), then run
+`load`. `tools.local_pg` only connects to localhost, so it can never write to
+production. Run `load` again whenever you want a clean copy. An incremental
+`build_db --current-season` right after a load should report
+`new races inserted this run: 0`, apart from results that are genuinely new.
 
 ## Deploying
 
