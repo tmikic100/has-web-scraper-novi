@@ -474,6 +474,24 @@ def search_athletes(name: str, exact: bool = False):
         conn.close()
 
 
+# World/Europe ranks are switched off for now (see wiki/rankings.md): the
+# columns stay in the database, but responses leave them out. Set to True,
+# together with pipeline/weekly_update.py INTERNATIONAL_RANKS, to bring them
+# back.
+INTERNATIONAL_RANKS = False
+INTERNATIONAL_RANK_FIELDS = tuple(
+    f'{scope}_rank_{bracket}'
+    for scope in ('world', 'europe') for bracket in ('senior', 'u23', 'u20', 'u18')
+)
+
+
+def _drop_international(row):
+    if not INTERNATIONAL_RANKS:
+        for field in INTERNATIONAL_RANK_FIELDS:
+            row.pop(field, None)
+    return row
+
+
 def _rank_history(conn, raceathlete_ids):
     """rank_snapshot rows (one per wa_ranking run) for these raceathletes:
     {raceathlete_id: [snapshot, ...]}, oldest first. Shows how a result's
@@ -493,7 +511,7 @@ def _rank_history(conn, raceathlete_ids):
     """, raceathlete_ids).fetchall()
     history = defaultdict(list)
     for row in rows:
-        d = dict(row)
+        d = _drop_international(dict(row))
         raceathlete_id = d.pop('raceathlete_id')
         history[raceathlete_id].append(d)
     return dict(history)
@@ -525,7 +543,7 @@ def _career_rows(conn, athlete_id: int, season_id: Optional[int] = None):
         query += " AND r.season_id = ?"
         params.append(season_id)
     query += " ORDER BY r.date"
-    results = [dict(row) for row in conn.execute(query, params).fetchall()]
+    results = [_drop_international(dict(row)) for row in conn.execute(query, params).fetchall()]
 
     history_by_raceathlete = _rank_history(conn, [r['raceathlete_id'] for r in results])
     for r in results:

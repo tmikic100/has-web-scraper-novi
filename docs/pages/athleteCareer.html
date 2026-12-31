@@ -163,18 +163,11 @@ function renderProgressionTable(results) {
     ["national_rank_u18", "National rank (U18)"],
     ["national_rank_u16", "National rank (U16)"],
     ["national_rank_u14", "National rank (U14)"],
-    ["world_rank_senior", "World rank (senior)"],
-    ["world_rank_u23", "World rank (U23)"],
-    ["world_rank_u20", "World rank (U20)"],
-    ["world_rank_u18", "World rank (U18)"],
-    ["europe_rank_senior", "Europe rank (senior)"],
-    ["europe_rank_u23", "Europe rank (U23)"],
-    ["europe_rank_u20", "Europe rank (U20)"],
-    ["europe_rank_u18", "Europe rank (U18)"],
+    // World/Europe ranks are switched off for now (app/api.py
+    // INTERNATIONAL_RANKS); add their columns back here with them.
   ];
 
-  // Show only rank columns where at least one PB has a value (world/Europe
-  // ranks are empty for most athletes).
+  // Show only rank columns where at least one PB has a value.
   const RANK_COLUMNS = ALL_RANK_COLUMNS.filter(([field]) =>
     rows.some(d => d.pb && d.pb[field] != null)
   );

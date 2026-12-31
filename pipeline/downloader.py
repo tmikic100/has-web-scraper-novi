@@ -1,6 +1,8 @@
 """Step 1 of the weekly update: download has.hr's raw files into data/.
 
   download_all()      season tables -> data/tablice_sezone/<year>/<file>
+  fetch_season()      one season, only the files has.hr changed since the
+                      last run (If-Modified-Since + sha256; the weekly run)
   download_clubs()    club directory -> data/tablice_sezone/klubovi/page_N.html
   download_records()  national record lists -> data/tablice_sezone/rekordi/
                       (only for tools/check_records.py, not the weekly run)
@@ -13,6 +15,7 @@ Run: python -m pipeline.downloader                   every season + clubs
      python -m pipeline.downloader --current-season  this year only + clubs
                                                      (the weekly workflow)
 """
+import hashlib
 import os
 import re
 import time
@@ -109,6 +112,69 @@ def download_all(current_season_only=False):
         print(f"[{i}/{len(links)}] saved {year}/{filename}")
 
         time.sleep(0.2)  # be polite to the server
+
+
+def season_links(year):
+    """{file name: URL} of one season's tables on has.hr's index page."""
+    links = {}
+    for url in get_table_links():
+        match = re.search(r"/tabsez/(\d{4})/([^/]+)$", url)
+        if match and int(match.group(1)) == year:
+            links[match.group(2)] = url
+    return links
+
+
+def fetch_season(year, known, names=None, conditional=True):
+    """Fetches one season's tables, downloading only what has.hr changed.
+
+    known: {file name: {"sha256": ..., "last_modified": ...}} from the last
+    successful run (weekly_update keeps it in the database). Each file is
+    requested with If-Modified-Since its stored Last-Modified date, so an
+    unchanged file costs one request with no body (304). A file that does
+    come back is saved and compared by sha256, so a touched-but-identical
+    file doesn't count as changed.
+
+    names: only these files (default: every file of the season).
+    conditional=False: download every file in full (--force, or to fetch a
+    changed file's twin).
+
+    Returns (fingerprint, changed, saved): the new {file name: {...}} for
+    every requested file, the names whose content changed (or are new), and
+    the names now saved on disk."""
+    links = season_links(year)
+    if names is not None:
+        links = {n: u for n, u in links.items() if n in names}
+    year_dir = os.path.join(OUTPUT_DIR, str(year))
+    os.makedirs(year_dir, exist_ok=True)
+    fingerprint, changed, saved = {}, set(), set()
+    for name, url in links.items():
+        old = known.get(name) or {}
+        headers = dict(HEADERS)
+        if conditional and old.get("last_modified"):
+            headers["If-Modified-Since"] = old["last_modified"]
+        try:
+            resp = requests.get(url, headers=headers, timeout=30)
+            if resp.status_code != 304:
+                resp.raise_for_status()
+        except requests.RequestException as e:
+            # Not in the new fingerprint, so it's compared again next run.
+            print(f"  FAILED {year}/{name}: {e}")
+            continue
+        if resp.status_code == 304:
+            fingerprint[name] = old
+            print(f"  unchanged {year}/{name} (304)")
+            continue
+        # Raw bytes: the files are cp1250 and parse_tables decodes them.
+        with open(os.path.join(year_dir, name), "wb") as f:
+            f.write(resp.content)
+        saved.add(name)
+        sha = hashlib.sha256(resp.content).hexdigest()
+        fingerprint[name] = {"sha256": sha, "last_modified": resp.headers.get("Last-Modified")}
+        if sha != old.get("sha256"):
+            changed.add(name)
+        print(f"  {'changed' if name in changed else 'same content'} {year}/{name}")
+        time.sleep(0.2)  # be polite to the server
+    return fingerprint, changed, saved
 
 
 def download_clubs():

@@ -170,6 +170,27 @@ class ParsedRow:
     # Combined events only: the version label (see combined_version_label),
     # None for the senior version and for every other event.
     combined_version: str | None = None
+    # The line's place in its has.hr list (one event section of one age-group
+    # table): its rank number, with equal marks sharing the first one's
+    # number (1, 2, 2, 4). None for unranked lines. See number_positions.
+    position: int | None = None
+
+
+def number_positions(rows):
+    """Sets each ranked row's position: its number in its list as has.hr
+    lists it (rank restarts at 1 for every list), equal marks sharing the
+    first one's number. The national ranks are exactly these numbers."""
+    prev_position = prev_value = None
+    for row in rows:
+        if row.rank is None:
+            continue
+        value = normalize_mark(row.mark_raw)
+        if row.rank > 1 and value is not None and value == prev_value:
+            row.position = prev_position
+        else:
+            row.position = row.rank
+        prev_position, prev_value = row.position, value
+    return rows
 
 
 def _to_iso(date_str):
@@ -872,10 +893,10 @@ def parse_file(path):
     special case themselves."""
     path = Path(path)
     if path.name == 'TMIn02.htm':
-        return parse_legacy_indoor_2002(path, 'M')
+        return number_positions(parse_legacy_indoor_2002(path, 'M'))
     if path.name == 'TWIn02.htm':
-        return parse_legacy_indoor_2002(path, 'F')
-    return parse_standard_file(path)
+        return number_positions(parse_legacy_indoor_2002(path, 'F'))
+    return number_positions(parse_standard_file(path))
 
 
 # --- National record lists (rekordi) ----------------------------------------

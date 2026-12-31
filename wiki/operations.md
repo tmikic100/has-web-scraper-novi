@@ -36,11 +36,13 @@ link and the admin page only work when the site is opened from localhost.
 
 | Command | Does |
 |---|---|
-| `python -m pipeline.weekly_update` | the weekly run: download this season, stop if has.hr hasn't changed, else build + both rankings (`--force`, `--check-only`) |
+| `python -m pipeline.weekly_update` | the weekly run: ask has.hr which of this year's tables changed, stop if none, else load just those (`--force`, `--check-only`) |
+| `python -m pipeline.weekly_update --year 2026` | the same for one specific season (in January: last year's late results) |
+| `python -m pipeline.weekly_update --initial` | set up an empty database: every season, from scratch (`--yes` to wipe one that has data) |
 | `python -m pipeline.downloader` | download has.hr season tables + club directory |
 | `python -m pipeline.downloader --current-season` | same, this calendar year's tables only (weekly workflow) |
 | `python -m pipeline.build_db` | add new results (incremental) |
-| `python -m pipeline.build_db --current-season` | add new results from this year's folder only (weekly workflow) |
+| `python -m pipeline.build_db --current-season` | add new results from this year's folder only (`--year 2025` for another one; `--files ssm25.html ...` for just some tables) |
 | `python -m pipeline.build_db --fresh` | rebuild from scratch |
 | `python -m pipeline.wa_ranking --scope national` | national ranks for this season |
 | `python -m pipeline.wa_ranking --scope international` | world/Europe ranks (slow, many web requests) |
@@ -188,13 +190,14 @@ railway cron run --service weekly-update --yes     # run now, off schedule
 railway logs --service weekly-update               # output of the last run
 ```
 
-A run's log ends with either "Nothing new on has.hr" or "Done; fingerprint
-saved." Railway starts a cron run only if the previous one has exited, so a
+A run's log ends with either "Nothing new on has.hr" or "Done; 2026
+fingerprint saved." Railway starts a cron run only if the previous one has exited, so a
 slow international ranking can't overlap the next week's run.
 
-The GitHub workflow `update-db.yml` is for manual runs only (with a "force"
-option). Don't start it while a Railway run is going: two builds at once
-would both insert the same new results.
+The GitHub workflow `update-db.yml` is for manual runs only, with a "year"
+option (empty = the current year) and a "force" option. Don't start it while
+a Railway run is going: two builds at once would both insert the same new
+results.
 
 ## Which clubs the site shows
 
@@ -250,6 +253,11 @@ Then rebuild locally and run the check again.
 
 ## Yearly chores
 
+- **January:** has.hr keeps adding late results to the finished season for a
+  while. Run GitHub → Actions → **Update database** with year = last year
+  (`weekly_update --year 2026`) now and then; it only loads tables that
+  changed. The Monday run switches to the new year by itself and does
+  nothing until has.hr publishes its first table.
 - **January:** in `.gitignore`, change `!data/tablice_sezone/2026/` to the new
   year once has.hr publishes it.
 - **When has.hr adds a record event:** run `tools/check_records`, then

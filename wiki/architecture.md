@@ -26,17 +26,25 @@ has.hr ──► pipeline/downloader.py ──► data/tablice_sezone/   raw sea
 | Weekly update | Railway cron service `weekly-update` (`Dockerfile.pipeline`); `update-db.yml` for manual runs | Mondays 05:00 UTC |
 | International ranks, on demand | GitHub Actions `update-international-ranking.yml` | manual only |
 
-The weekly update is one command, `python -m pipeline.weekly_update`:
+The update is one command, `python -m pipeline.weekly_update`, with three
+modes: the current year (the weekly run), `--year YYYY` (one specific
+season, e.g. last year in January) and `--initial` (an empty database, every
+season). The first two do as little as possible:
 
-1. Download this season's tables from has.hr.
-2. Compare their sha256 fingerprint with the one the last successful run
-   stored in `build_info` (`source_hashes`).
-3. Nothing changed: stop. Nothing is written and worldathletics.org isn't
-   contacted.
-4. Something changed: `build_db --current-season` → national ranks →
-   international ranks (about 3 h of worldathletics.org requests). The new
-   fingerprint is stored only after all three succeed, so a failed run is
-   redone the next week.
+1. Ask has.hr for each of the season's tables with `If-Modified-Since` the
+   `Last-Modified` date the last successful run stored in `build_info`
+   (`source_files_<year>`). An unchanged table answers 304 with no content.
+   A table that comes back is compared by sha256.
+2. Nothing changed: stop. Nothing is written, and the club directory isn't
+   downloaded. (Only newly learned `Last-Modified` dates are saved.)
+3. Something changed: download each changed table's other-gender twin (an
+   age group's ranks are rewritten from both tables together) and the club
+   directory, then `build_db --year Y --files <tables>` (new results plus the
+   national ranks: each result's number in has.hr's lists; only values that
+   differ are written) → rank history. The fingerprint is stored only after
+   every step succeeds, so a failed run is redone the next time.
+   International ranks (about 3 h of worldathletics.org requests) are
+   switched off for now; see rankings.md.
 
 The API image (`Dockerfile`) contains only `app/`. The weekly-update image
 (`Dockerfile.pipeline`) adds `pipeline/` and the WA scoring tables.

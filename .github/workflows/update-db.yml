@@ -5,6 +5,10 @@ name: Update database
 on:
   workflow_dispatch:
     inputs:
+      year:
+        description: "Season to update (empty = the current year; e.g. last year in January)"
+        type: string
+        default: ""
       force:
         description: "Run every step even if has.hr hasn't changed"
         type: boolean
@@ -37,9 +41,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Downloads this season from has.hr and stops there if nothing changed
-      # since the last successful run; otherwise build_db + national and
-      # international rankings (~3.5 h). See pipeline/weekly_update.py.
-      # Run manually with force=true to redo every step anyway.
-      - name: Weekly update
-        run: python -m pipeline.weekly_update ${{ inputs.force && '--force' || '' }}
+      # Asks has.hr which of the season's tables changed since the last
+      # successful run (If-Modified-Since) and stops there if none did;
+      # otherwise loads just those tables. See pipeline/weekly_update.py.
+      # year: another season than the current one. force: load every table.
+      - name: Update
+        env:
+          YEAR: ${{ inputs.year }}
+        run: python -m pipeline.weekly_update ${YEAR:+--year "$YEAR"} ${{ inputs.force && '--force' || '' }}

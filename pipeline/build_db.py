@@ -258,8 +258,10 @@ ALTER TABLE club ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT TRU
 
 -- club_id (relays): the club behind the team name ("AGRAM, ZAGREB"), so a
 -- relay counts for club records even when has.hr lists no runners
--- (2002-2008). age_groups (relays): every age-group season table listing it
--- ("mj,jj,ss") -- api.py's records accept a relay for those age groups.
+-- (2002-2008). age_groups: every age-group season table listing the result
+-- ("mj,jj,ss"). api.py's records accept a relay for those age groups;
+-- wa_ranking's national ranks rank each event in the age groups whose
+-- tables list it (individual results too).
 ALTER TABLE race ADD COLUMN IF NOT EXISTS club_id INTEGER;
 ALTER TABLE race ADD COLUMN IF NOT EXISTS age_groups TEXT;
 
@@ -271,6 +273,17 @@ CREATE TABLE IF NOT EXISTS build_info (key TEXT PRIMARY KEY, value TEXT NOT NULL
 
 # Age-group file codes, youngest first (U14 ... senior).
 AGE_GROUP_ORDER = ('md', 'dd', 'mj', 'jj', 'ms', 'ss')
+# Age-group file code -> its national rank bracket (raceathlete.national_rank_*).
+AGE_GROUP_BRACKET = {'ss': 'senior', 'ms': 'u23', 'jj': 'u20', 'mj': 'u18', 'dd': 'u16', 'md': 'u14'}
+NATIONAL_BRACKETS = ('senior', 'u23', 'u20', 'u18', 'u16', 'u14')
+
+
+def merge_age_groups(stored, code):
+    """race.age_groups ("mj,jj,ss") with one more age-group code added, in
+    AGE_GROUP_ORDER."""
+    groups = set(filter(None, (stored or '').split(','))) | {code}
+    return ','.join(g for g in AGE_GROUP_ORDER if g in groups)
+
 # club_name_key: accent-free uppercase words, so relay team names
 # ("MLADOST, ZAGREB") can be matched to club directory names ("HAAK Mladost").
 CLUB_NAME_KEY_RE = re.compile(r'[^A-Z0-9]+')
@@ -336,6 +349,12 @@ class Loader:
         self.race_cache = {}  # physical-race identity -> race_id (see _race_key)
         self.new_race_count = 0  # races actually inserted this run (vs already-known)
         self.relay_state = {}  # relay race_id -> (club_id, age_groups) as stored
+        self.race_groups = {}  # individual race_id -> age_groups as stored
+        # National ranks = has.hr list positions (ParsedRow.position), per
+        # bracket: (race_id, athlete_id) for an individual result, race_id
+        # for a relay (every runner gets the team's place). See write_ranks.
+        self.individual_ranks = {}
+        self.relay_ranks = {}
         self.team_clubs = {}  # (club name key, city key) -> {(words dropped, club code)}
         self.scorer = Scorer()
 
@@ -378,6 +397,9 @@ class Loader:
         for race_id, club_id, age_groups in self.conn.execute(
                 'SELECT id, club_id, age_groups FROM race WHERE info IS NOT NULL'):
             self.relay_state[race_id] = (club_id, age_groups)
+        for race_id, age_groups in self.conn.execute(
+                'SELECT id, age_groups FROM race WHERE info IS NULL'):
+            self.race_groups[race_id] = age_groups
 
     def get_season_id(self, year):
         """Get-or-create, like the other get_*_id methods: cached id, or
@@ -635,6 +657,14 @@ class Loader:
                 'ON CONFLICT (race_id, athlete_id) DO NOTHING',
                 (race_id, athlete_id),
             )
+            # Every age-group table listing this result (see ENSURE_SQL),
+            # added on each sighting; only written when it grew.
+            stored_groups = self.race_groups.get(race_id)
+            groups = merge_age_groups(stored_groups, row.age_group_code)
+            if groups != stored_groups:
+                self.conn.execute('UPDATE race SET age_groups = ? WHERE id = ?', (groups, race_id))
+                self.race_groups[race_id] = groups
+            self.note_rank(self.individual_ranks, (race_id, athlete_id), row)
         else:
             # --- Relay result branch ---
             race_key = (discipline_id, season_id, row.relay_team_name, row.mark_raw,
@@ -656,13 +686,13 @@ class Loader:
             # (see ENSURE_SQL). Re-checked on every sighting so existing rows
             # pick both up too; only written when something changed.
             stored_club, stored_groups = self.relay_state.get(race_id, (None, None))
-            groups = set(filter(None, (stored_groups or '').split(','))) | {row.age_group_code}
-            groups = ','.join(g for g in AGE_GROUP_ORDER if g in groups)
+            groups = merge_age_groups(stored_groups, row.age_group_code)
             club_id = self.club_for_team(row.relay_team_name) if club_team else None
             if (club_id, groups) != (stored_club, stored_groups):
                 self.conn.execute('UPDATE race SET club_id = ?, age_groups = ? WHERE id = ?',
                                   (club_id, groups, race_id))
                 self.relay_state[race_id] = (club_id, groups)
+            self.note_rank(self.relay_ranks, race_id, row)
             # Link every leg runner of this relay to the same race row --
             # this is *why* a relay race can have multiple raceathlete rows
             # (one per leg) where an individual race only ever has one.
@@ -678,6 +708,53 @@ class Loader:
                 )
 
 
+    @staticmethod
+    def note_rank(ranks, key, row):
+        """Remembers a row's list position as its national rank in the
+        row's bracket. has.hr occasionally lists a result twice in one age
+        group with different numbers (2002 mjm02 prints the U18 3000 m list
+        twice, once with a runner missing; 2019 ssm19's mixed 4x400 m lacks
+        a team ssw19 has): the higher number wins, since a line missing from
+        a list can only make the numbers below it smaller."""
+        if row.position is None:
+            return
+        bracket = AGE_GROUP_BRACKET[row.age_group_code]
+        brackets = ranks.setdefault(key, {})
+        if bracket not in brackets or row.position > brackets[bracket]:
+            brackets[bracket] = row.position
+
+    def write_ranks(self, year, scopes):
+        """Writes one season's national ranks for the (bracket, indoor)
+        scopes whose files were loaded: every result of the season in a
+        scope gets exactly the position its has.hr list gives it (NULL if
+        that list doesn't show it). Only values that differ from what's
+        stored are written, so an unchanged list costs no writes. Returns
+        the number of rank values changed."""
+        season_id = self.get_season_id(year)
+        rows = self.conn.execute(f"""
+            SELECT ra.race_id, ra.athlete_id, r.info IS NOT NULL, d.indoor,
+                   {', '.join(f'ra.national_rank_{b}' for b in NATIONAL_BRACKETS)}
+            FROM raceathlete ra
+            JOIN race r ON r.id = ra.race_id
+            JOIN discipline d ON d.id = r.discipline_id
+            WHERE r.season_id = ?
+        """, (season_id,)).fetchall()
+        updates = {b: [] for b in NATIONAL_BRACKETS}
+        for race_id, athlete_id, is_relay, indoor, *current in rows:
+            wanted = (self.relay_ranks.get(race_id) if is_relay
+                      else self.individual_ranks.get((race_id, athlete_id))) or {}
+            for bracket, stored in zip(NATIONAL_BRACKETS, current):
+                if (bracket, bool(indoor)) in scopes and wanted.get(bracket) != stored:
+                    updates[bracket].append((wanted.get(bracket), race_id, athlete_id))
+        for bracket, params in updates.items():
+            if params:
+                self.conn.executemany(
+                    f'UPDATE raceathlete SET national_rank_{bracket} = ? '
+                    'WHERE race_id = ? AND athlete_id = ?', params)
+        self.individual_ranks, self.relay_ranks = {}, {}
+        return sum(len(p) for p in updates.values())
+
+
 def season_files(year_dir):
     """Season-table files in one year folder, sorted by name."""
     return sorted(
@@ -686,7 +763,7 @@ def season_files(year_dir):
     )
 
 
-def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None):
+def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None, only_files=None):
     """Loads every year folder in data_dir into `schema`.
 
     fresh=True wipes the schema first and runs SCHEMA_SQL; otherwise the
@@ -694,8 +771,13 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None):
     on a database from an older schema version fails on missing columns, so
     use --fresh after schema changes.
 
-    only_year: load just that year's folder (the weekly run, which only
-    downloads the current season); every other season is left as it is.
+    only_year: load just that year's folder (the weekly run); every other
+    season is left as it is.
+
+    only_files: with only_year, load just these file names from it (the
+    weekly run passes the files has.hr changed, each with its other-gender
+    twin: a (age group, indoor) pair's national ranks are rewritten from
+    both files together, see Loader.write_ranks).
 
     --test passes the fixture folder and TEST_SCHEMA; nothing else differs."""
     print(f"Target: {db.describe(schema)}{' (fresh)' if fresh else ''}")
@@ -705,6 +787,10 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None):
     if is_new_db:
         conn.executescript(SCHEMA_SQL)
     conn.executescript(ENSURE_SQL)
+    # Committed straight away: on Postgres "ALTER TABLE ... ADD COLUMN IF NOT
+    # EXISTS" takes an exclusive lock even when the column exists, and held
+    # until the build's final commit it would block the API's reads.
+    conn.commit()
     loader = Loader(conn, clubs_dir=data_dir / 'klubovi')
     if not is_new_db:
         loader.load_existing_state()
@@ -725,19 +811,29 @@ def build(fresh=False, data_dir=DATA_DIR, schema=PROD_SCHEMA, only_year=None):
     for year_dir in year_dirs:
         year = int(year_dir.name)
         year_parsed = []
-        for path in season_files(year_dir):
+        paths = season_files(year_dir)
+        if only_files is not None:
+            missing = set(only_files) - {p.name for p in paths}
+            if missing:
+                raise SystemExit(f"not in {year_dir}: {', '.join(sorted(missing))}")
+            paths = [p for p in paths if p.name in only_files]
+        for path in paths:
             try:
                 year_parsed.append((path, parse_file(path)))
             except ValueError as e:
                 print(f"  WARN skip {path.name}: {e}")
 
         year_row_count = 0
+        scopes = set()  # (bracket, indoor) whose lists were loaded
         for path, rows in year_parsed:
             for row in rows:
                 loader.load_row(row)
+                scopes.add((AGE_GROUP_BRACKET[row.age_group_code], bool(row.indoor)))
                 year_row_count += 1
+        changed = loader.write_ranks(year, scopes)
         total_rows += year_row_count
-        print(f"{year}: loaded {year_row_count} rows from {len(year_parsed)} files")
+        print(f"{year}: loaded {year_row_count} rows from {len(year_parsed)} files, "
+              f"{changed} national rank values changed")
 
 
     # A new data version tells the API (and browsers) to drop cached responses.
@@ -773,8 +869,14 @@ if __name__ == '__main__':
                               'instead of the default incremental update (needed after a '
                               'schema change)')
     parser.add_argument('--current-season', action='store_true',
-                         help="load only this calendar year's folder (incremental only; the "
-                              'weekly workflow, which downloads just this season)')
+                         help="load only this calendar year's folder (incremental only); "
+                              'same as --year <this year>')
+    parser.add_argument('--year', type=int,
+                         help="load only this year's folder (incremental only)")
+    parser.add_argument('--files', nargs='+', metavar='NAME',
+                         help='with --year: load only these files of that folder, e.g. '
+                              'ssm26.html ssw26.html (the weekly run: the changed files and '
+                              'their other-gender twins)')
     parser.add_argument('--test', action='store_true',
                          help='build the "test_build" SQLite database from the fixtures in '
                               'data/test_data/ instead of the real data')
@@ -794,9 +896,13 @@ if __name__ == '__main__':
         print(f"Available test weeks: {weeks}" if weeks else "No test-week snapshots found.")
         raise SystemExit
 
-    if args.current_season and (args.fresh or args.test):
-        parser.error('--current-season only makes sense for an incremental update of the '
+    if args.current_season:
+        args.year = datetime.now().year
+    if args.year is not None and (args.fresh or args.test):
+        parser.error('--year/--current-season only make sense for an incremental update of the '
                      'real data (a --fresh build needs every season)')
+    if args.files and args.year is None:
+        parser.error('--files requires --year')
     if args.test_week is not None and not args.test:
         parser.error('--test-week requires --test')
     if args.test and db.is_postgres():
@@ -818,4 +924,4 @@ if __name__ == '__main__':
             print(f"[test] copied {src.name} -> {dst}")
         build(fresh=args.fresh, data_dir=TEST_DATA_DIR, schema=TEST_SCHEMA)
     else:
-        build(fresh=args.fresh, only_year=datetime.now().year if args.current_season else None)
+        build(fresh=args.fresh, only_year=args.year, only_files=args.files)

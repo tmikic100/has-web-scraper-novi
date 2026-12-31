@@ -524,6 +524,77 @@ def _unchanged(latest_row, cols, new_values):
     return all(latest_row[col] == val for col, val in zip(cols, new_values))
 
 
+# --- National ranks ----------------------------------------------------------
+# has.hr's season tables are the national rankings: one list per age group
+# and event, best first. A result's national rank in an age group is simply
+# its number in that age group's list (equal marks share a number), and none
+# where that list doesn't show it. build_db writes these while loading the
+# tables (parse_tables.number_positions, build_db.Loader.write_ranks), so
+# every listed line -- youth implements, road races, combined events,
+# separate hand-timing lists, relays (each runner gets the team's place) --
+# carries exactly has.hr's number. This step only records rank history.
+NON_CLUB_SUFFIX = ' - ne klubska'
+
+
+def compute_season_national_ranks(conn, season_year, discipline_name=None):
+    """{raceathlete_id: {bracket: rank}} for one season: the national ranks
+    build_db wrote, which are exactly the results' positions in has.hr's
+    season tables (see build_db.Loader.write_ranks)."""
+    rows = conn.execute("""
+        SELECT ra.id AS raceathlete_id,
+               ra.national_rank_senior AS senior, ra.national_rank_u23 AS u23,
+               ra.national_rank_u20 AS u20, ra.national_rank_u18 AS u18,
+               ra.national_rank_u16 AS u16, ra.national_rank_u14 AS u14
+        FROM race r
+        JOIN raceathlete ra ON ra.race_id = r.id
+        JOIN discipline d ON d.id = r.discipline_id
+        JOIN season s ON s.id = r.season_id
+        WHERE s.year = ? AND (? IS NULL OR d.name = ? OR d.name = ?)
+          AND COALESCE(ra.national_rank_senior, ra.national_rank_u23, ra.national_rank_u20,
+                       ra.national_rank_u18, ra.national_rank_u16, ra.national_rank_u14) IS NOT NULL
+    """, (season_year, discipline_name, discipline_name,
+          None if discipline_name is None else discipline_name + NON_CLUB_SUFFIX)).fetchall()
+    brackets = ('senior', 'u23', 'u20', 'u18', 'u16', 'u14')
+    return {r['raceathlete_id']: {b: r[b] for b in brackets if r[b] is not None} for r in rows}
+
+
+def process_national(conn, season_year, discipline_name=None, scrape_date=None, scrape_week=None):
+    """Records one season's national ranks (written by build_db) in
+    rank_snapshot: a row for each result whose ranks changed."""
+    ranks = compute_season_national_ranks(conn, season_year, discipline_name)
+    values = {rid: tuple(r.get(b) for b in ('senior', 'u23', 'u20', 'u18', 'u16', 'u14'))
+              for rid, r in ranks.items()}
+
+    if scrape_date is not None:
+        conflict_cols, conflict_where = "raceathlete_id, scrape_date", "scrape_date IS NOT NULL"
+    else:
+        conflict_cols, conflict_where = "raceathlete_id, scrape_week", "scrape_week IS NOT NULL"
+    ids = list(values)
+    latest = {}
+    for i in range(0, len(ids), 5000):
+        latest.update(fetch_latest_snapshots(conn, ids[i:i + 5000]))
+    snapshot_rows = [(rid, scrape_date, scrape_week) + v for rid, v in values.items()
+                     if not _unchanged(latest.get(rid), NATIONAL_SNAPSHOT_COLS, v)]
+    if snapshot_rows:
+        conn.executemany(f"""
+            INSERT INTO rank_snapshot(
+                raceathlete_id, scrape_date, scrape_week,
+                national_rank_senior, national_rank_u23, national_rank_u20,
+                national_rank_u18, national_rank_u16, national_rank_u14
+            ) VALUES (?,?,?, ?,?,?,?,?,?)
+            ON CONFLICT({conflict_cols}) WHERE {conflict_where} DO UPDATE SET
+                national_rank_senior = excluded.national_rank_senior,
+                national_rank_u23 = excluded.national_rank_u23,
+                national_rank_u20 = excluded.national_rank_u20,
+                national_rank_u18 = excluded.national_rank_u18,
+                national_rank_u16 = excluded.national_rank_u16,
+                national_rank_u14 = excluded.national_rank_u14
+        """, snapshot_rows)
+    conn.commit()
+    print(f"Season {season_year}: {len(values)} results with a national rank "
+          f"({len(snapshot_rows)} changed).", flush=True)
+
+
 def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, discipline_name=None,
                      scrape_date=None, scrape_week=None, scope='all'):
     """Ranks one season: groups results by (discipline, gender, indoor),
@@ -535,8 +606,14 @@ def process_ranking(conn, cache, season_year, force_refresh, group_limit=None, d
     scope: 'national' (no network), 'international' (world/Europe, many
     worldathletics.org requests) or 'all'. Each scope only writes its own
     columns, so the two weekly workflows never overwrite each other."""
-    do_national = scope in ('national', 'all')
-    do_international = scope in ('international', 'all')
+    if scope in ('national', 'all'):
+        process_national(conn, season_year, discipline_name, scrape_date, scrape_week)
+    if scope == 'national':
+        return
+    # National ranks are done above (process_national); the per-event loop
+    # below is world/Europe only.
+    do_national = False
+    do_international = True
     target_rows = get_target_rows(conn, season_year, discipline_name)
     print(f"Season {season_year}: {len(target_rows)} individual results to check.", flush=True)
 
